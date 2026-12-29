@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+<defs>
+<radialGradient id="rind" cx=".36" cy=".28" r=".85"><stop offset="0" stop-color="#5dbb58"/><stop offset="1" stop-color="#1c6b38"/></radialGradient>
+<radialGradient id="flesh" cx=".4" cy=".35" r=".8"><stop offset="0" stop-color="#ff6b74"/><stop offset="1" stop-color="#e6304d"/></radialGradient>
+<linearGradient id="disc" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#fdf6ee"/><stop offset=".5" stop-color="#d9d4de"/><stop offset="1" stop-color="#f6eef3"/></linearGradient>
+<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#3a1f3d"/><stop offset="1" stop-color="#1b1226"/></linearGradient>
+</defs>
+<circle cx="256" cy="256" r="240" fill="url(#rind)"/>
+<circle cx="256" cy="256" r="206" fill="#eaf7d2"/>
+<circle cx="256" cy="256" r="190" fill="url(#flesh)"/>
+<circle cx="256" cy="256" r="158" fill="url(#disc)"/>
+<path d="M278.5 200.4 L315.2 109.5 A158 158 0 0 1 346.6 126.6 L290.4 206.9 A60 60 0 0 0 278.5 200.4 Z" fill="#ff8a3d" opacity="0.8"/>
+<path d="M233.5 311.6 L196.8 402.5 A158 158 0 0 1 165.4 385.4 L221.6 305.1 A60 60 0 0 0 233.5 311.6 Z" fill="#ff8a3d" opacity="0.8"/>
+<path d="M290.4 206.9 L346.6 126.6 A158 158 0 0 1 373.4 150.3 L300.6 215.9 A60 60 0 0 0 290.4 206.9 Z" fill="#ffd34d" opacity="0.8"/>
+<path d="M221.6 305.1 L165.4 385.4 A158 158 0 0 1 138.6 361.7 L211.4 296.1 A60 60 0 0 0 221.6 305.1 Z" fill="#ffd34d" opacity="0.8"/>
+<path d="M300.6 215.9 L373.4 150.3 A158 158 0 0 1 394.2 179.4 L308.5 226.9 A60 60 0 0 0 300.6 215.9 Z" fill="#7ccf5b" opacity="0.8"/>
+<path d="M211.4 296.1 L138.6 361.7 A158 158 0 0 1 117.8 332.6 L203.5 285.1 A60 60 0 0 0 211.4 296.1 Z" fill="#7ccf5b" opacity="0.8"/>
+<path d="M308.5 226.9 L394.2 179.4 A158 158 0 0 1 407.9 212.4 L313.7 239.5 A60 60 0 0 0 308.5 226.9 Z" fill="#4db6e2" opacity="0.8"/>
+<path d="M203.5 285.1 L117.8 332.6 A158 158 0 0 1 104.1 299.6 L198.3 272.5 A60 60 0 0 0 203.5 285.1 Z" fill="#4db6e2" opacity="0.8"/>
+<path d="M313.7 239.5 L407.9 212.4 A158 158 0 0 1 413.8 247.7 L315.9 252.9 A60 60 0 0 0 313.7 239.5 Z" fill="#a779e0" opacity="0.8"/>
+<path d="M198.3 272.5 L104.1 299.6 A158 158 0 0 1 98.2 264.3 L196.1 259.1 A60 60 0 0 0 198.3 272.5 Z" fill="#a779e0" opacity="0.8"/>
+<circle cx="256" cy="256" r="60" fill="#fff8ef" stroke="#cfc6d2" stroke-width="6"/>
+<circle cx="256" cy="256" r="30" fill="#3a1f3d"/>
+</svg>

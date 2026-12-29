@@ -1,0 +1,12 @@
+{% set base = lookup('file', '4K Butter.json') | from_json %}
+{% set cpu = rip_encoder_final.startswith('x26') %}
+{% set up = rip_upscale_4k and (not cpu or rip_upscale_4k_on_cpu) %}
+{% set p = base.PresetList[0] | combine({
+     'VideoEncoder': rip_encoder_final,
+     'VideoPreset': ('medium' if cpu else 'quality'),
+     'VideoOptionExtra': '',
+     'VideoQualitySlider': rip_quality | float,
+     'PictureAllowUpscaling': up,
+     'PresetDescription': 'Disc rips for Plex: ' ~ rip_encoder_final ~ (', always 3840x2160' if up else ', source resolution (max 4K)') ~ ', HDR passthrough, English audio copy + AAC stereo, no subtitles. Made by the rip_pipeline playbook.'
+   }) %}
+{{ base | combine({'PresetList': [p]}) | to_nice_json(indent=2) }}

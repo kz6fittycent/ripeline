@@ -1,0 +1,957 @@
+#!/usr/bin/python3 -I
+"""rip-publish: copy finished encodes to SHARE as a movie or TV episodes.
+
+Called by rip-encode. A "disc" is one folder MakeMKV made in ~/Videos/RIPS
+(or a single file at its top level). Once every title of a disc is encoded,
+the disc is classified and copied:
+
+  movie  -> MOVIES_DIR/<Title>.mp4                  (longest title only)
+  tv     -> TV_DIR/<Show>/Season NN/<Show> - SxxEyy.mp4
+  (the library and these folders are set in ~/.config/rip-encode/config.env)
+
+How it decides, in order:
+  1. an override set with `rip-encode file <disc> ...`
+  2. the disc/folder name: "S1", "Season 2", "S01D2" ... means TV
+  3. durations: 3+ titles of 15-70 min means TV (season unknown -> held),
+     one title of 60+ min means movie
+Anything unclear is held, and Telegram says how to file it.
+
+If SHARE already has the same movie/episode under any name or extension
+(X-Men.mp4, XMEN.m4v ...; same length within 12 min/12%), the new copy only
+replaces it whenever the old copy is below the new encode's resolution (4K
+wherever possible), unless the old copy has a higher resolution than the disc
+itself (an upscaled DVD never replaces a real 1080p copy). An old 4K copy is only
+replaced by a disc that is really 4K and at least as good: HDR beats SDR, and
+at the same level the new one must be plainly richer (twice the effective
+video data, HEVC counting 1.6x H.264, or 5.1 where the old is stereo-only).
+An upscaled 1080p disc never pushes out a real 4K file. One exception beats all
+of that: an old copy whose audio the TVs can't play (no TV_AUDIO codec, e.g.
+DTS-only) is always replaced by a new copy that has playable audio.
+
+Movie names follow Plex unless you named the disc yourself: a disc that replaces
+a copy takes that copy's Plex title and year (Oceans Thirteen -> Ocean's
+Thirteen (2007)); a film new to SHARE is renamed after Plex matches it, but only
+when Plex's title is the same film (otherwise the name stays and Telegram says so). The old file then moves to REPLACED_DIR/<date>/ and is
+deleted after REPLACED_DAYS (14). Otherwise the disc is held.
+
+  rip-publish run                 publish discs that are ready
+  rip-publish file DISC movie "Title (Year)"
+  rip-publish file DISC tv "Show" SEASON [FIRST_EPISODE]
+  rip-publish replace DISC        replace SHARE's copy even if it is not worse
+  rip-publish held                list held discs
+  rip-publish cleanup             trash local encodes KEEP_DAYS after copying
+"""
+import json, os, re, shlex, shutil, subprocess, sys, time, urllib.parse, urllib.request
+from pathlib import Path
+
+
+def _load_config():
+    """Settings from ~/.config/rip-encode/config.env (KEY=value lines); real
+    environment variables win."""
+    try:
+        lines = (Path.home() / ".config/rip-encode/config.env").read_text().splitlines()
+    except OSError:
+        return
+    for l in lines:
+        l = l.strip()
+        if l and not l.startswith("#") and "=" in l:
+            k, v = l.split("=", 1)
+            os.environ.setdefault(k.strip(), v.strip().strip("'\""))
+
+
+_load_config()
+
+HOME = Path.home()
+RIPS = Path(os.environ.get("RIPS", HOME / "Videos/RIPS"))
+OUT = Path(os.environ.get("OUT", HOME / "Videos/Encoded"))
+# The library ("SHARE"): a local folder by default. For a network share, set
+# SHARE to its mount point and SHARE_URL to what `gio mount` should mount.
+SHARE = Path(os.environ.get("SHARE", HOME / "Videos/Library"))
+SHARE_URL = os.environ.get("SHARE_URL", "")
+MOVIES = Path(os.environ.get("MOVIES_DIR", SHARE / "Movies"))
+TV = Path(os.environ.get("TV_DIR", SHARE / "TV Shows"))
+REPLACED = Path(os.environ.get("REPLACED_DIR", SHARE / "Replaced"))  # keep outside every Plex library
+REPLACED_DAYS = int(os.environ.get("REPLACED_DAYS", "14"))
+# Audio codecs the TVs play directly. An old copy with none of these (DTS-only,
+# TrueHD-only ...) is replaced by a new one that has one, whatever its picture.
+TV_AUDIO = set(os.environ.get("TV_AUDIO", "aac ac3 eac3 mp3 opus flac pcm_s16le pcm_s24le").split())
+# Optional: write straight to the file server's disk over SSH (faster than an
+# SMB mount, and resumable); reads still use the mount. SHARE_REMOTE is the
+# library's path on that server. Empty SHARE_HOST = write locally/through the mount.
+SHARE_HOST = os.environ.get("SHARE_HOST", "")
+SHARE_REMOTE = os.environ.get("SHARE_REMOTE", "")
+SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=10"]
+KEEP_DAYS = int(os.environ.get("KEEP_DAYS", "3"))
+STATE = HOME / ".local/state/rip-encode"
+DONE, FAILED = STATE / "done.tsv", STATE / "failed.tsv"
+PUBLISHED = STATE / "published.tsv"       # disc  encoded  dest  epoch  kept|trashed
+HELD = STATE / "held.json"                # disc -> reason
+OVERRIDES = STATE / "overrides.json"      # disc -> {"kind":..., ...}
+COUNTERS = STATE / "tv-episodes.json"     # "show|season" -> last episode number
+ENV_FILE = HOME / ".config/rip-encode/telegram.env"
+SETTLE = 180  # a disc's raw rips must be untouched this long before publishing (3 min)
+
+JUNK = re.compile(r"(?i)\b(uhd|4k|2160p|1080p|blu[ -]?ray|bd|dvd|ws|fs|widescreen|fullscreen|"
+                  r"remastered|special edition|collectors edition|disc ?\d+|disk ?\d+|d\d+|"
+                  r"s\d+ ?d\d+|s\d+|season ?\d+|vol(ume)? ?\d+|t\d\d)\b")
+SEASON = re.compile(r"(?i)(?:^|[ _.\-])(?:s|season)[ _.\-]?(\d{1,2})(?=$|[ _.\-]|d\d)")
+DISCNO = re.compile(r"(?i)(?:^|[ _.\-]|\d)(?:d|disc|disk)[ _.\-]?(\d{1,2})(?=$|[ _.\-]|[ab]$)")  # D1B = disc 1 side B
+YEAR = re.compile(r"\((\d{4})\)")
+
+
+def log(msg):
+    print(time.strftime("%F %T"), msg, flush=True)
+
+
+def notify(text):
+    if not ENV_FILE.exists():
+        return  # Telegram not set up
+    try:
+        env = dict(l.strip().split("=", 1) for l in ENV_FILE.read_text().splitlines() if "=" in l)
+        data = urllib.parse.urlencode({"chat_id": env["TELEGRAM_CHAT"], "text": text}).encode()
+        urllib.request.urlopen("https://api.telegram.org/bot%s/sendMessage" % env["TELEGRAM_TOKEN"], data, timeout=20)
+    except Exception as e:
+        log("telegram send failed: %s" % e)
+
+
+def rows(path):
+    if not path.exists():
+        return []
+    return [l.split("\t") for l in path.read_text().splitlines() if l.strip()]
+
+
+def jload(path):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def jsave(path, obj):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(obj, indent=1, sort_keys=True))
+    tmp.replace(path)
+
+
+def duration(f):
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(f)],
+                       capture_output=True, text=True)
+    try:
+        return float(r.stdout.strip())
+    except ValueError:
+        return 0.0
+
+
+def disc_of(path, root):
+    rel = Path(path).relative_to(root)
+    return rel.parts[0] if len(rel.parts) > 1 else rel.stem
+
+
+def clean(name):
+    """THE_MATRIX_UHD -> The Matrix ; keeps a (Year)."""
+    name = re.sub(r"_t\d\d$", "", name)
+    year = YEAR.search(name)
+    year = year.group(1) if year else None
+    s = re.sub(r"[_.]+", " ", name)
+    s = re.sub(r"\(\d{4}\)", " ", s)
+    s = JUNK.sub(" ", s)
+    s = re.sub(r"[\s\-]+$|^[\s\-]+", "", re.sub(r"\s+", " ", s))
+    if s.isupper() or s.islower():
+        small = {"a", "an", "and", "as", "at", "for", "in", "of", "on", "or", "the", "to"}
+        words = s.lower().split()
+        roman = re.compile(r"(?i)^(i{1,3}|iv|vi{0,3}|ix|x{1,2}i{0,3})$")
+        s = " ".join(w.upper() if roman.match(w) or re.search(r"\d", w) else
+                     w if i and w in small else w[:1].upper() + w[1:] for i, w in enumerate(words))
+    s = re.sub(r'[<>:"/\\|?*]', "", s).strip()
+    return ("%s (%s)" % (s, year)) if year and s else s
+
+
+def norm(s):
+    s = re.sub(r"(?i)[ _]*season[ _]*\d+$", "", s)
+    return re.sub(r"[^a-z0-9]", "", s.lower())
+
+
+def ensure_share():
+    if not SHARE_URL:  # local library: just make sure the folders exist
+        for d in (MOVIES, TV):
+            d.mkdir(parents=True, exist_ok=True)
+        return True
+    if MOVIES.parent.is_dir():
+        return True
+    subprocess.run(["gio", "mount", SHARE_URL], capture_output=True, timeout=60)
+    return MOVIES.parent.is_dir()
+
+
+def ready_discs():
+    """Discs whose every rip is encoded (or failed) and whose rips have been quiet SETTLE seconds.
+    No wait after the last encode: the copy starts as soon as it is done."""
+    done = rows(DONE)
+    failed = {r[0] for r in rows(FAILED)}
+    published = {r[0] for r in rows(PUBLISHED)}
+    by_disc = {}
+    for r in done:
+        src, out, when = r[0], r[1], int(r[2])
+        if Path(out).exists():
+            by_disc.setdefault(disc_of(src, RIPS), []).append((src, Path(out), when))
+    now = time.time()
+    for disc, items in sorted(by_disc.items()):
+        if disc in published:
+            continue
+        srcdir = RIPS / disc
+        if (srcdir / ".ripping").exists():
+            continue  # rip-auto is still ripping this disc
+        if srcdir.is_dir():
+            known = {i[0] for i in items} | failed
+            rips = list(srcdir.rglob("*.mkv"))
+            if any(str(f) not in known for f in rips):
+                continue  # still ripping or encoding
+            if rips and now - max(f.stat().st_mtime for f in rips) < SETTLE:
+                continue
+        if any((OUT / disc).rglob("*.part")) if (OUT / disc).is_dir() else False:
+            continue
+        yield disc, sorted(i[1] for i in items)
+
+
+# Disc labels that say nothing about the film (authoring-tool defaults), plus
+# rip-auto's own DISC_<date> fallback. A disc named like this is held for a name.
+GENERIC_LABEL = re.compile(r"(?i)^(logical[ _]?volume[ _]?id|volume[ _]?id|dvd[ _]?video|dvd[ _]?volume|dvd|"
+                           r"bd[ _]?rom|bdmv|blu[ _]?ray|bluray|video[ _]?ts|disc|disk|untitled|no[ _]?name|"
+                           r"volume|movie|feature|title|main[ _]?feature|new[ _]?volume|cdrom|disc_\d{8}_\d{4})(?:[ _]?\d{1,2})?$")
+
+
+def generic_label(disc):
+    """True when the disc name is a placeholder (LOGICAL_VOLUME_ID, DVD_VIDEO, ...)."""
+    name = re.sub(r"_\d+$", "", disc.strip()) if not re.search(r"disc_\d{8}_\d{4}$", disc, re.I) else disc
+    # Studio catalog codes like WHG0NNW1: one word, with a digit followed later by a letter.
+    code = bool(re.fullmatch(r"[A-Za-z0-9]{5,12}", name)) and bool(re.search(r"\d.*[A-Za-z]", name))
+    return bool(GENERIC_LABEL.match(name)) or bool(GENERIC_LABEL.match(disc.strip())) \
+        or not re.search(r"[A-Za-z]{2}", name) or code
+
+
+def disc_title(stems):
+    """The title name MakeMKV read from the disc (it names the files after it, e.g.
+    "The Proposal_t00.mkv"), when the volume label is only a code. "" if that is a
+    placeholder too (title_t00, B1_t01)."""
+    for stem in stems:
+        name = re.sub(r"_t\d\d$", "", stem).strip()
+        if name and not generic_label(name):
+            return name
+    return ""
+
+
+ROMAN = re.compile(r"^(i{1,3}|iv|vi{0,3}|ix|x{1,2}i{0,3})$")
+
+
+def label_words(s):
+    s = re.sub(r"_t\d\d$", "", s).lower().replace("&", " and ")
+    w = re.sub(r"[^a-z0-9]+", " ", s).split()
+    return w[1:] if w[:1] == ["the"] else w
+
+
+def coded_label(disc, stems):
+    """MakeMKV's title name when the label is that name plus 1-2 short studio/region codes
+    (F9_UPB75 -> "F9", A_TEAM_FD -> "The A-Team", PITCH_PERFECT_NA -> "Pitch Perfect").
+    "" when the label is not like that. Disc numbers (_2) and sequel numerals (_IV) are not codes."""
+    # The label itself vouches for the name here, so a short one like "F9" is fine;
+    # only true placeholders ("title") are refused.
+    title = next((t for t in (re.sub(r"_t\d\d$", "", st).strip() for st in stems) if t), "")
+    if not title or GENERIC_LABEL.match(title):
+        return ""
+    lw, tw = label_words(disc), label_words(title)
+    for k in (1, 2):
+        head, tail = lw[:-k], lw[-k:]
+        # A code has a digit (UPB75) or is 3 letters or less (FD, NA, UHD); BATMAN_BEGINS is no code.
+        if head and head == tw and all((len(w) <= 3 or re.search(r"\d", w)) and len(w) <= 6 and w not in tw
+                                       and not ROMAN.match(w) and not re.fullmatch(r"\d{1,3}|(?:19|20)\d\d", w) for w in tail):
+            return title
+    return ""
+
+
+def classify(disc, files):
+    """Return (plan, reason). plan = list of (encoded file, dest path) or None if held."""
+    ov = jload(OVERRIDES).get(disc)
+    durs = {f: duration(f) for f in files}
+    season = SEASON.search(disc)
+    discno = DISCNO.search(disc)
+    eps = [f for f in files if 15 * 60 <= durs[f] <= 70 * 60]
+    longest = max(files, key=lambda f: durs[f])
+
+    kind = ov["kind"] if ov else None
+    if not kind:
+        if season:
+            kind = "tv"
+        elif len(eps) >= 3:
+            return None, ("looks like TV (%d episode-length titles) but the disc name %r has no season number"
+                          % (len(eps), disc))
+        elif durs[longest] >= 60 * 60:
+            kind = "movie"
+        else:
+            return None, "could not tell movie from TV (longest title %d min)" % (durs[longest] // 60)
+
+    name = disc
+    if generic_label(disc) and not (ov or {}).get("title") and not (ov or {}).get("show"):
+        # The label is a code (PPL1NNE1): fall back to the title name on the disc.
+        # No year in it; plex_sync renames the file to Plex's "Title (Year)".
+        name = disc_title([longest.stem]) if kind == "movie" else ""
+        if not name:
+            return None, ("the disc has no real name (%r is a placeholder label), so it can't be named for Plex"
+                          % disc)
+        log("%s: label is a placeholder, using the disc's title name %r" % (disc, name))
+    elif kind == "movie" and not (ov or {}).get("title") and coded_label(disc, [longest.stem]):
+        # F9_UPB75: the label ends in a studio code; the disc's title name is the clean one.
+        name = coded_label(disc, [longest.stem])
+        log("%s: label ends in a code, using the disc's title name %r" % (disc, name))
+
+    if kind == "movie":
+        title = (ov or {}).get("title") or clean(name)
+        if not title:
+            return None, "could not make a movie title from %r" % disc
+        return [(longest, MOVIES / (title + ".mp4"))], None
+
+    # TV
+    # A flip side / second copy with the same label gets a "_2" folder from rip-auto:
+    # that is not part of the show name (GILLIGANS_ISLAND_SEASON1_DISC1_2).
+    base = re.sub(r"_\d{1,2}$", "", disc)
+    # A flip side named after the disc number (DISC1_SIDE_A, D1_B) is not part of the show.
+    base = re.sub(r"(?i)((?:disc|disk|d)[ _.\-]?\d{1,2})[ _.\-]*(?:side[ _.\-]?)?[ab]$", r"\1", base)
+    show = (ov or {}).get("show") or clean(base if SEASON.search(base) else disc)
+    snum = int((ov or {}).get("season") or season.group(1))
+    if not show:
+        return None, "could not make a show name from %r" % disc
+    # Drop extras (<15 min) and a "play all" title (about the sum of the others).
+    cand = [f for f in files if durs[f] >= 15 * 60]
+    if len(cand) > 2:
+        med = sorted(durs[f] for f in cand)[len(cand) // 2]
+        cand = [f for f in cand if durs[f] <= 1.8 * med]
+    if not cand:
+        return None, "no episode-length titles on %r" % disc
+    key = "%s|%d" % (norm(show), snum)
+    if ov and ov.get("first"):
+        first = int(ov["first"])
+    elif key in jload(COUNTERS):
+        last_disc = jload(COUNTERS).get(key + "#disc")
+        if discno and last_disc and int(discno.group(1)) > last_disc + 1:
+            # A disc in between is missing (lost, or not ripped yet): counting on would
+            # give this disc the missing disc's episode numbers.
+            return None, ("disc %d of %s season %d is missing (last one done: disc %d), so this disc's "
+                          "episode numbers are unknown. Give its first episode number"
+                          % (last_disc + 1, show, snum, last_disc))
+        first = jload(COUNTERS)[key] + 1
+    elif not discno or int(discno.group(1)) == 1:
+        first = 1
+    else:
+        return None, ("disc %s of %s season %d was done before disc 1, so episode numbers are unknown"
+                      % (discno.group(1), show, snum))
+    showdir = next((d for d in sorted(TV.iterdir()) if d.is_dir() and norm(d.name) == norm(show)
+                    and not re.search(r"(?i)season", d.name)), TV / show) if TV.is_dir() else TV / show
+    if showdir.is_dir() and not (ov or {}).get("show"):
+        show = showdir.name  # the folder already on SHARE spells it right (Gilligan's, not Gilligans)
+    sdir = next((d for d in sorted(showdir.iterdir()) if d.is_dir()
+                 and re.fullmatch(r"(?i)season[ _]*0*%d" % snum, d.name)), None) if showdir.is_dir() else None
+    sdir = sdir or showdir / ("Season %02d" % snum)
+    plan = [(f, sdir / ("%s - S%02dE%02d.mp4" % (show, snum, first + i))) for i, f in enumerate(cand)]
+    return plan, None
+
+
+# ------------------------------------------------ writing to SHARE
+def rpath(p):
+    """A SHARE path as seen on the machine that does the writing."""
+    return SHARE_REMOTE + "/" + str(Path(p).relative_to(SHARE)) if SHARE_HOST else str(p)
+
+
+def rsh(*args):
+    """Run a command where SHARE's disk is; return its stdout."""
+    cmd = SSH + [SHARE_HOST, shlex.join(args)] if SHARE_HOST else list(args)
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    if r.returncode != 0:
+        raise OSError("%s failed: %s" % (args[0], (r.stderr or r.stdout).strip()[-300:]))
+    return r.stdout
+
+
+def rmkdir(d):
+    """mkdir -p on SHARE with every new level world-writable, like the rest of the share."""
+    rsh("sh", "-c", 'umask 000 && mkdir -p -- "$1"', "sh", rpath(d))
+
+
+def push(src, part, tries=6):
+    """rsync src to part on SHARE. Stalls time out after 5 min and resume; size is checked."""
+    target = "%s:%s" % (SHARE_HOST, rpath(part)) if SHARE_HOST else str(part)
+    base = ["rsync", "--whole-file", "--inplace", "--partial", "--timeout=300", "--mkpath", "--perms", "--chmod=D2777,F666"]
+    if SHARE_HOST:
+        base += ["-e", shlex.join(SSH)]
+    rmkdir(part.parent)
+    for attempt in range(1, tries + 1):
+        cmd = base + (["--append-verify"] if attempt > 1 else []) + [str(src), target]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode == 0:
+            break
+        log("rsync try %d/%d for %s failed (exit %d): %s" % (attempt, tries, part.name, r.returncode,
+                                                             r.stderr.strip()[-200:]))
+        if attempt == tries:
+            raise OSError("rsync gave up on %s after %d tries (exit %d)" % (part.name, tries, r.returncode))
+        time.sleep(60)
+    size = int(rsh("stat", "-c", "%s", rpath(part)).strip())
+    if size != src.stat().st_size:
+        rsh("rm", "-f", "--", rpath(part))
+        raise OSError("size mismatch copying %s (%d vs %d)" % (part.name, size, src.stat().st_size))
+
+
+def rrename(a, b):
+    """Rename on SHARE, never over an existing file."""
+    rsh("sh", "-c", 'test ! -e "$2" && mv -- "$1" "$2"', "sh", rpath(a), rpath(b))
+
+
+# ------------------------------------------------ replacing older copies
+VIDEO_EXT = {".mp4", ".m4v", ".mkv", ".avi", ".mov", ".wmv", ".mpg", ".mpeg", ".ts", ".m2ts"}
+RES_NAMES = {4: "4K", 3: "1080p", 2: "720p", 1: "SD"}
+
+
+def probe(f):
+    """(width, hdr, seconds) of a video file, or None."""
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                        "stream=width,color_transfer:format=duration", "-of", "json", str(f)],
+                       capture_output=True, text=True)
+    try:
+        j = json.loads(r.stdout)
+        s = j["streams"][0]
+        return int(s["width"]), s.get("color_transfer") in ("smpte2084", "arib-std-b67"), float(j["format"]["duration"])
+    except (ValueError, KeyError, IndexError):
+        return None
+
+
+def res_class(width):
+    return 4 if width >= 3000 else 3 if width >= 1800 else 2 if width >= 1200 else 1
+
+
+# How much picture a codec gets per bit, relative to H.264.
+CODEC_EFFICIENCY = {"hevc": 1.6, "av1": 2.0, "vp9": 1.5, "h264": 1.0, "mpeg4": 0.6, "mpeg2video": 0.5,
+                    "msmpeg4v3": 0.5, "wmv3": 0.6, "vc1": 0.9}
+
+
+def richness(f):
+    """(effective video kbps, most audio channels) of a file, or None."""
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
+                        "stream=codec_type,codec_name,bit_rate,channels:format=bit_rate", "-of", "json", str(f)],
+                       capture_output=True, text=True)
+    try:
+        j = json.loads(r.stdout)
+    except ValueError:
+        return None
+    v = next((x for x in j.get("streams", []) if x.get("codec_type") == "video"), None)
+    if not v:
+        return None
+    audio = [x for x in j["streams"] if x.get("codec_type") == "audio"]
+    vbr = int(v.get("bit_rate") or 0)
+    if not vbr:  # MKV often has no per-stream rate: total minus a rough audio share
+        vbr = max(int(j.get("format", {}).get("bit_rate") or 0) - 640000 * len(audio), 0)
+    eff = vbr / 1000 * CODEC_EFFICIENCY.get(v.get("codec_name"), 1.0)
+    return eff, max([int(a.get("channels") or 0) for a in audio] or [0])
+
+
+def clearly_better(new, old):
+    """Same resolution and HDR, but the new file is plainly the better copy:
+    at least twice the effective video data, or 5.1+ audio where the old one
+    is stereo-only and its video is no worse."""
+    n, o = richness(new), richness(old)
+    if not n or not o:
+        return False
+    if o[0] > 0 and n[0] >= 2 * o[0]:
+        return True
+    return n[1] >= 6 and o[1] <= 2 and n[0] >= o[0]
+
+
+def tv_audio(f):
+    """True if the file has an audio track the TVs play, False if it has audio but
+    none of it plays (DTS-only ...), None if there is no audio or it can't be read."""
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
+                        "stream=codec_name", "-of", "csv=p=0", str(f)], capture_output=True, text=True)
+    codecs = {c.strip() for c in r.stdout.split()} - {""}
+    if r.returncode or not codecs:
+        return None
+    return bool(codecs & TV_AUDIO)
+
+
+def quality_name(q):
+    return RES_NAMES[q[0]] + (" HDR" if q[1] else "")
+
+
+NUMBER_WORDS = {w: str(i) for i, w in enumerate(
+    "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen "
+    "sixteen seventeen eighteen nineteen twenty".split())}
+
+
+def title_keys(name):
+    """Keys used to spot the same movie under another name: X-Men.mp4 = XMEN.m4v = X Men (2000)."""
+    s = re.sub(r"\.[A-Za-z0-9]{2,4}$", "", name).lower().replace("&", " and ")
+    s = re.sub(r"\(\d{4}\)", " ", s)
+    s = re.sub(r"[^a-z0-9]+", " ", s).strip()
+    s = re.sub(r"^the ", "", s)
+    # Ocean's Twelve = Oceans_12: number words count as digits
+    s = " ".join(NUMBER_WORDS.get(w, w) for w in s.split())
+    keys = {s.replace(" ", "")}
+    m = re.match(r"(.+) (?:19|20)\d\d$", s)  # Gladiator.2000.mp4
+    if m:
+        keys.add(m.group(1).replace(" ", ""))
+    keys.discard("")
+    return keys
+
+
+def same_length(a, b):
+    """Same film: within 12 minutes or 12% (theatrical vs extended still counts)."""
+    return abs(a - b) <= max(12 * 60, 0.12 * max(a, b))
+
+
+def episode_no(name):
+    m = re.search(r"(?i)s(\d{1,2})[ _.\-]*e(\d{1,3})|(?<!\d)(\d{1,2})x(\d{2,3})(?!\d)", name)
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2))) if m.group(1) else (int(m.group(3)), int(m.group(4)))
+
+
+def existing_copies(dest, new_secs):
+    """Older files on SHARE that are the same movie/episode as dest."""
+    found = []
+    if MOVIES in dest.parents:
+        keys = title_keys(dest.name)
+        cands = [f for f in MOVIES.iterdir() if f.is_file() and f.suffix.lower() in VIDEO_EXT
+                 and title_keys(f.name) & keys]
+    else:
+        show = dest.name.rsplit(" - S", 1)[0]
+        ep = episode_no(dest.name)
+        cands = [f for d in TV.iterdir() if d.is_dir() and norm(d.name) == norm(show)
+                 for f in d.rglob("*") if f.is_file() and f.suffix.lower() in VIDEO_EXT and episode_no(f.name) == ep]
+    for f in cands:
+        info = probe(f)
+        if info and same_length(info[2], new_secs):
+            found.append((f, (res_class(info[0]), info[1])))
+        elif f == dest:
+            found.append((f, None))  # same name but a different length or unreadable: never replace blindly
+    return found
+
+
+def retire(f):
+    """Move an older copy (and its sidecar files like .srt) out of the Plex library."""
+    day = REPLACED / time.strftime("%Y-%m-%d")
+    base = MOVIES if MOVIES in f.parents else TV
+    rel = Path(base.name) / f.relative_to(base)
+    moved = []
+    for side in [f] + [s for s in f.parent.iterdir() if s != f and s.name.startswith(f.stem + ".")
+                       and s.suffix.lower() in (".srt", ".ass", ".ssa", ".sub", ".idx", ".vtt", ".nfo", ".jpg", ".png")]:
+        to = day / rel.parent / side.name
+        rmkdir(to.parent)
+        rsh("mv", "-n", "--", rpath(side), rpath(to))
+        moved.append(side.name)
+    if f.parent not in (MOVIES, TV):
+        rsh("sh", "-c", 'rmdir -- "$1" 2>/dev/null || true', "sh", rpath(f.parent))
+    log("retired %s" % ", ".join(moved))
+
+
+def source_quality(encoded):
+    """Quality of what the disc really had (encodes are upscaled, so ask the raw rip)."""
+    src = next((r[0] for r in rows(DONE) if r[1] == str(encoded)), None)
+    info = probe(src) if src and Path(src).exists() else None
+    info = info or probe(encoded)
+    return (res_class(info[0]), info[1]), info[2]
+
+
+# ------------------------------------------------ Plex
+PLEX_ENV = HOME / ".config/rip-encode/plex.env"
+PLEX_ROOT = os.environ.get("PLEX_SHARE_ROOT", str(SHARE))  # the library as Plex's machine sees it
+
+
+def plex_conf():
+    try:
+        return dict(l.strip().split("=", 1) for l in PLEX_ENV.read_text().splitlines() if "=" in l)
+    except OSError:
+        return None
+
+
+def plex(conf, endpoint, method="GET", **params):
+    import xml.etree.ElementTree as ET
+    q = urllib.parse.urlencode(params)
+    req = urllib.request.Request("%s%s%s" % (conf["PLEX_URL"], endpoint, ("?" + q) if q else ""), method=method,
+                                 headers={"X-Plex-Token": conf["PLEX_TOKEN"], "Accept": "application/xml"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        body = r.read()
+    return ET.fromstring(body) if body.strip() else None
+
+
+def plex_path(p):
+    return PLEX_ROOT + "/" + str(Path(p).relative_to(SHARE))
+
+
+def plex_items(conf, key, kind):
+    """{plex file path: (ratingKey, guid, title, year)} for a library."""
+    t = {"movie": 1, "show": 4}.get(kind, 1)
+    root = plex(conf, "/library/sections/%s/all" % key, type=t)
+    out = {}
+    for v in root:
+        for pt in v.iter("Part"):
+            out[pt.get("file")] = (v.get("ratingKey"), v.get("guid"), v.get("title"), v.get("year"))
+    return out
+
+
+def plex_name(title, year):
+    """Plex's official title as a SHARE file name: Mission: Impossible -> Mission - Impossible (1996)."""
+    t = re.sub(r"\s*:\s*", " - ", title or "")
+    t = re.sub(r'[<>"/\\|?*\x00-\x1f]', "", t)
+    t = re.sub(r"\s+", " ", t).strip(" .")
+    return ("%s (%s)" % (t, year)) if t and year else t
+
+
+def plex_movie_index():
+    """{plex file path: (ratingKey, guid, title, year)} for the library holding MOVIES, or {}."""
+    conf = plex_conf()
+    if not conf:
+        return {}
+    try:
+        for d in plex(conf, "/library/sections"):
+            if plex_path(MOVIES) in [l.get("path") for l in d.findall("Location")]:
+                return plex_items(conf, d.get("key"), d.get("type"))
+    except Exception as e:
+        log("plex lookup failed: %s" % e)
+    return {}
+
+
+def same_film_name(a, b):
+    """Names that differ only in punctuation, case or year (Oceans Thirteen = Ocean's Thirteen (2007))."""
+    return bool(title_keys(a + ".x") & title_keys(b + ".x"))
+
+
+def set_published_dest(old, new):
+    out = []
+    for r in rows(PUBLISHED):
+        if len(r) == 5 and r[2] == str(old):
+            r[2] = str(new)
+        out.append("\t".join(r))
+    if out:
+        tmp = PUBLISHED.with_suffix(".tmp"); tmp.write_text("\n".join(out) + "\n"); tmp.replace(PUBLISHED)
+
+
+def plex_scan(conf, key, folders):
+    for folder in sorted(folders):
+        plex(conf, "/library/sections/%s/refresh" % key, path=folder)
+    time.sleep(10)
+    for _ in range(90):  # wait up to 15 min for the scan
+        d = plex(conf, "/library/sections/%s" % key)
+        if d is None or d.get("refreshing") in (None, "0"):
+            break
+        time.sleep(10)
+    time.sleep(5)
+
+
+def plex_analyzed(conf, rk):
+    """True once Plex has read the file's streams (until then it shows Video/Audio: None)."""
+    m = plex(conf, "/library/metadata/%s" % rk)
+    return m is not None and any(med.get("videoCodec") and med.find(".//Stream") is not None
+                                 for med in m.iter("Media"))
+
+
+def plex_wait_analyzed(conf, rk):
+    """After a rename Plex keeps the entry but re-reads the file later: ask it to do so now
+    and wait (up to 10 min), so the film never shows up with Video/Audio: None."""
+    if plex_analyzed(conf, rk):
+        return True
+    plex(conf, "/library/metadata/%s/analyze" % rk, method="PUT")
+    for _ in range(60):
+        time.sleep(10)
+        if plex_analyzed(conf, rk):
+            return True
+    return False
+
+
+def plex_sync(pairs):
+    """pairs = [(new SHARE path, [retired old SHARE paths])].
+    Rescan the changed folders, check Plex sees every new file, put a new movie on
+    the same Plex entry its old copy had (Plex can mis-match a bare title, e.g.
+    Red.mp4 -> "Rippy"; re-matching also brings the watch history back), then empty
+    the library's trash so the old entries go away. Trash is only emptied when every
+    new file was found, so a scan during a SHARE outage can never wipe the library.
+    Returns lines for Telegram."""
+    conf = plex_conf()
+    if not conf:
+        return ""
+    try:
+        sections = [(d.get("key"), d.get("type"), d.get("title"), [l.get("path") for l in d.findall("Location")])
+                    for d in plex(conf, "/library/sections")]
+
+        def section_of(pp):
+            best = None
+            for key, kind, title, locs in sections:
+                for loc in locs:
+                    if (pp == loc or pp.startswith(loc.rstrip("/") + "/")) and (not best or len(loc) > len(best[3])):
+                        best = (key, kind, title, loc)
+            return best
+
+        targets = {}  # key -> {"kind","title","folders","pairs":[(newpp,[oldpp])]}
+        renamable = {plex_path(p[0]): p[0] for p in pairs if len(p) > 2 and p[2]}
+        pairs = [p[:2] for p in pairs]
+        for new, olds in pairs:
+            npp = plex_path(new)
+            sec = section_of(npp)
+            if not sec:
+                continue
+            t = targets.setdefault(sec[0], {"kind": sec[1], "title": sec[2], "folders": set(), "pairs": []})
+            t["folders"].add(plex_path(Path(new).parent))
+            opps = [plex_path(o) for o in olds]
+            t["folders"].update(plex_path(Path(o).parent) for o in olds)
+            t["pairs"].append((npp, opps))
+        out = []
+        for key, t in targets.items():
+            before = plex_items(conf, key, t["kind"])  # what the old files were matched to
+            plex_scan(conf, key, t["folders"])
+            after = plex_items(conf, key, t["kind"])
+            missing = [n for n, _ in t["pairs"] if n not in after]
+            if missing:
+                log("plex: %s did not pick up %s; trash left alone" % (t["title"], missing))
+                out.append("⚠️ Plex %s has not picked up %s yet (old entries left alone)" % (
+                    t["title"], ", ".join(Path(m).name for m in missing)))
+                continue
+            for npp, opps in t["pairs"]:
+                rk, guid, title, year = after[npp]
+                old = next((before[o] for o in opps if o in before), None)
+                if t["kind"] == "movie" and old and old[1] and old[1] != guid:
+                    plex(conf, "/library/metadata/%s/match" % rk, method="PUT",
+                         guid=old[1], name=old[2] or "", year=old[3] or "")
+                    log("plex: re-matched %s from %r to %r (%s)" % (Path(npp).name, title, old[2], old[3]))
+                    out.append("Plex re-matched %s: %s → %s (%s), as the old copy was" % (
+                        Path(npp).name, title, old[2], old[3]))
+                    title, year = old[2], old[3]
+                if npp in renamable and not old:
+                    # A film new to SHARE: take Plex's official name when Plex matched the same
+                    # film (names differ only in punctuation/case/year); never on a mis-match.
+                    cur = Path(renamable[npp])
+                    want = plex_name(title, year)
+                    if want and want + cur.suffix != cur.name:
+                        if same_film_name(want, cur.stem):
+                            dest = cur.with_name(want + cur.suffix)
+                            try:
+                                rrename(cur, dest)
+                            except OSError as e:
+                                log("plex: rename %s -> %s failed: %s" % (cur.name, dest.name, e))
+                                out.append("⚠️ Could not rename %s to %s (%s)" % (cur.name, dest.name, e))
+                            else:
+                                set_published_dest(cur, dest)
+                                log("plex: renamed %s -> %s" % (cur.name, dest.name))
+                                plex_scan(conf, key, {plex_path(dest.parent)})
+                                again = plex_items(conf, key, t["kind"]).get(plex_path(dest))
+                                if again and guid and again[1] != guid:
+                                    plex(conf, "/library/metadata/%s/match" % again[0], method="PUT",
+                                         guid=guid, name=title or "", year=year or "")
+                                plex(conf, "/library/sections/%s/emptyTrash" % key, method="PUT")
+                                if again and not plex_wait_analyzed(conf, again[0]):
+                                    log("plex: %s not analyzed after 10 min" % dest.name)
+                                    out.append("⚠️ Plex hasn't read %s yet (shows Video: None for now)" % dest.name)
+                                out.append("Renamed to Plex's title: %s → %s" % (cur.name, dest.name))
+                                npp = plex_path(dest)
+                        else:
+                            log("plex: %s matched as %r (%s); name kept" % (cur.name, title, year))
+                            out.append("⚠️ Plex matched %s as \"%s (%s)\", which doesn't look like the same film. "
+                                       "Name kept; check the match in Plex (Fix Match)." % (cur.name, title, year))
+                            continue
+                out.append("Plex %s: %s = %s%s" % (t["title"], Path(npp).name, title, " (%s)" % year if year else ""))
+            if any(opps for _, opps in t["pairs"]):
+                time.sleep(5)
+                plex(conf, "/library/sections/%s/emptyTrash" % key, method="PUT")
+                log("plex: %s trash emptied" % t["title"])
+                out.append("Plex %s: old entries removed" % t["title"])
+        return "\n".join(out)
+    except Exception as e:
+        log("plex sync failed: %s" % e)
+        return "⚠️ Plex update failed (%s); it will catch up at its hourly scan" % e
+
+
+def hold(disc, reason, text):
+    held = jload(HELD)
+    if held.get(disc) != reason:
+        held[disc] = reason
+        jsave(HELD, held)
+        log("held %s: %s" % (disc, reason))
+        notify(text)
+
+
+def publish(disc, files):
+    plan, reason = classify(disc, files)
+    if plan is None:
+        hold(disc, reason, "📁 Not copied to SHARE yet: %s\n%s\n\nFile it with one of:\n"
+             "rip-encode file \"%s\" movie \"Title (Year)\"\n"
+             "rip-encode file \"%s\" tv \"Show\" SEASON [FIRST_EPISODE]" % (disc, reason, disc, disc))
+        return
+    force = jload(OVERRIDES).get(disc, {}).get("replace")
+    steps, kept = [], []
+    for src, dest in plan:
+        newq, secs = source_quality(src)
+        olds = existing_copies(dest, secs)
+        if any(q is None for _, q in olds):
+            hold(disc, "name taken: " + dest.name,
+                 "📁 Not copied: %s\nSHARE already has %s, but it is a different length (another film or cut?). "
+                 "Nothing was changed. Rename one of them, or pick a name with:\nrip-encode file \"%s\" movie \"Title (Year)\""
+                 % (disc, dest.name, disc))
+            return
+        # Everything on SHARE should be 4K where possible: an old copy below the new
+        # encode's resolution goes, unless the old copy came from a better source than
+        # this disc (a real 1080p copy is never pushed out by an upscaled DVD). An old
+        # copy at 4K only goes for a disc that really is 4K and at least as good (HDR,
+        # then plainly richer); never for an upscale.
+        outq = res_class((probe(src) or (0,))[0])
+        better_or_same = [(f, q) for f, q in olds if q[0] > newq[0] or (q[0] >= outq and
+                          (q > newq or (q == newq and not clearly_better(src, f))))]
+        # Audio the TVs can't play (DTS-only) beats picture: such an old copy always goes
+        # when the new one has playable audio.
+        if better_or_same and tv_audio(src):
+            bad = [f for f, _ in better_or_same if tv_audio(f) is False]
+            for f in bad:
+                log("replacing %s: its audio does not play on the TVs (no %s)" % (f.name, "/".join(sorted(TV_AUDIO))))
+            better_or_same = [(f, q) for f, q in better_or_same if f not in bad]
+        if better_or_same and not force:
+            kept += ["%s (%s, new is %s)" % (f.name, quality_name(q), quality_name(newq)) for f, q in better_or_same]
+        steps.append((src, dest, newq, [f for f, _ in olds]))
+    if kept:
+        hold(disc, "kept: " + "; ".join(kept),
+             "📁 Not copied: %s\nSHARE already has it at the same or better quality:\n• %s\n\n"
+             "Nothing was changed. To replace it anyway:\nrip-encode replace \"%s\"" % (disc, "\n• ".join(kept), disc))
+        return
+    named = bool(jload(OVERRIDES).get(disc, {}).get("title"))
+    if not named and any(o and d.parent == MOVIES for _, d, _, o in steps):
+        # Replacing a movie Plex already knows: use the old copy's official Plex name.
+        idx = plex_movie_index()
+        for i, (src, dest, newq, olds) in enumerate(steps):
+            hit = next((idx[plex_path(o)] for o in olds if plex_path(o) in idx), None)
+            want = plex_name(hit[2], hit[3]) if hit else ""
+            if dest.parent == MOVIES and want and want + dest.suffix != dest.name and same_film_name(want, dest.stem):
+                new = dest.with_name(want + dest.suffix)
+                if not new.exists() or new in olds:
+                    log("name from Plex: %s -> %s" % (dest.name, new.name))
+                    steps[i] = (src, new, newq, olds)
+    t0, retired = time.time(), []
+    pairs = []
+    for src, dest, newq, olds in steps:
+        pairs.append((dest, list(olds), not named and dest.parent == MOVIES))
+        log("copy %s -> %s" % (src, dest))
+        part = dest.with_name(dest.name + ".part")
+        push(src, part)
+        for old in olds:  # only after the new copy is safely on SHARE
+            retire(old)
+            retired.append("%s → replaced by %s" % (old.name, quality_name(newq)))
+        rrename(part, dest)
+        with PUBLISHED.open("a") as fh:
+            fh.write("%s\t%s\t%s\t%d\tkept\n" % (disc, src, dest, time.time()))
+    if TV in plan[0][1].parents:
+        counters = jload(COUNTERS)
+        m = re.search(r"S(\d\d)E(\d\d)\.mp4$", plan[-1][1].name)
+        show = re.sub(r" - S\d\dE\d\d\.mp4$", "", plan[-1][1].name)
+        ck = "%s|%d" % (norm(show), int(m.group(1)))
+        counters[ck] = max(counters.get(ck, 0), int(m.group(2)))  # discs can publish out of order
+        dn = DISCNO.search(disc)
+        if dn:  # last disc number done, to spot a missing disc later
+            counters[ck + "#disc"] = max(counters.get(ck + "#disc", 0), int(dn.group(1)))
+        jsave(COUNTERS, counters)
+    held = jload(HELD)
+    held.pop(disc, None)
+    jsave(HELD, held)
+    skipped = len(files) - len(plan)
+    lines = "\n".join("• " + str(d.relative_to(SHARE)) for _, d, _, _ in steps)
+    plex_line = plex_sync(pairs)
+    notify("📺 Copied to SHARE (%d min):\n%s%s%s%s" % ((time.time() - t0) // 60, lines,
+           "\n\nOlder copies moved to MOVIES_REPLACED (deleted after %d days):\n• %s" % (REPLACED_DAYS, "\n• ".join(retired))
+           if retired else "",
+           "\n(%d extra title(s) left in ~/Videos/Encoded)" % skipped if skipped else "",
+           "\n\n" + plex_line if plex_line else ""))
+
+
+def cmd_run():
+    # One copy run at a time (the background loop in rip-encode, `file`, `replace`).
+    import fcntl
+    STATE.mkdir(parents=True, exist_ok=True)
+    global _lock
+    _lock = open(STATE / "publish.lock", "w")
+    try:
+        fcntl.flock(_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return  # the run already going will pick this up
+    STATE.mkdir(parents=True, exist_ok=True)
+    discs = list(ready_discs())
+    if not discs:
+        return
+    if not ensure_share():
+        log("SHARE not mounted; will retry")
+        return
+    for disc, files in discs:
+        try:
+            publish(disc, files)
+        except Exception as e:
+            log("publish %s failed: %s" % (disc, e))
+            notify("❌ Copy to SHARE failed: %s\n%s\nWill retry on the next pass." % (disc, e))
+
+
+def cmd_file(args):
+    if len(args) < 3 or args[1] not in ("movie", "tv") or (args[1] == "tv" and len(args) < 4):
+        sys.exit(__doc__)
+    disc = args[0]
+    ov = {"kind": "movie", "title": args[2]} if args[1] == "movie" else \
+         {"kind": "tv", "show": args[2], "season": int(args[3]), "first": int(args[4]) if len(args) > 4 else None}
+    o = jload(OVERRIDES); ov["replace"] = o.get(disc, {}).get("replace"); o[disc] = ov; jsave(OVERRIDES, o)
+    h = jload(HELD); h.pop(disc, None); jsave(HELD, h)
+    print("saved: %s -> %s" % (disc, ov))
+    cmd_run()
+
+
+def cmd_replace(args):
+    if len(args) != 1:
+        sys.exit(__doc__)
+    o = jload(OVERRIDES); o.setdefault(args[0], {})["replace"] = True
+    if "kind" not in o[args[0]]:
+        o[args[0]]["kind"] = None
+    jsave(OVERRIDES, o)
+    h = jload(HELD); h.pop(args[0], None); jsave(HELD, h)
+    print("will replace SHARE's copy for %s" % args[0])
+    cmd_run()
+
+
+def purge_replaced():
+    if not REPLACED.is_dir():
+        return
+    cutoff = time.strftime("%Y-%m-%d", time.localtime(time.time() - REPLACED_DAYS * 86400))
+    for d in REPLACED.iterdir():
+        if d.is_dir() and re.fullmatch(r"\d{4}-\d\d-\d\d", d.name) and d.name < cutoff:
+            rsh("rm", "-rf", "--", rpath(d))
+            log("deleted %s" % d)
+
+
+def cmd_cleanup():
+    if ensure_share():
+        purge_replaced()
+    now, out = time.time(), []
+    for r in rows(PUBLISHED):
+        disc, src, dest, when, st = r
+        if st == "kept" and now - int(when) >= KEEP_DAYS * 86400 and ensure_share():
+            s, d = Path(src), Path(dest)
+            if s.exists() and d.exists() and d.stat().st_size == s.stat().st_size:
+                if subprocess.run(["gio", "trash", "--", src]).returncode == 0:
+                    st = "trashed"; log("trashed %s" % src)
+                    try:
+                        s.parent.rmdir() if s.parent != OUT else None
+                    except OSError:
+                        pass
+            elif not s.exists():
+                st = "trashed"
+        out.append("\t".join([disc, src, dest, when, st]))
+    if out:
+        tmp = PUBLISHED.with_suffix(".tmp"); tmp.write_text("\n".join(out) + "\n"); tmp.replace(PUBLISHED)
+
+
+if __name__ == "__main__":
+    a = sys.argv[1:]
+    if a[:1] == ["run"]:
+        cmd_run()
+    elif a[:1] == ["file"]:
+        cmd_file(a[1:])
+    elif a[:1] == ["replace"]:
+        cmd_replace(a[1:])
+    elif a[:1] == ["held"]:
+        for k, v in jload(HELD).items():
+            print("%s: %s" % (k, v))
+    elif a[:1] == ["cleanup"]:
+        cmd_cleanup()
+    else:
+        sys.exit(__doc__)

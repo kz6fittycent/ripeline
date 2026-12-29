@@ -1,0 +1,7 @@
+inventory.ini
+__pycache__/
+*.retry
+
+__pycache__/
+*.snap
+.venv/

@@ -1,0 +1,23 @@
+name: RipeLine got a disc wrong
+description: It picked the wrong title, the wrong name, or mixed up a movie and TV
+labels: [disc]
+body:
+  - type: input
+    id: film
+    attributes:
+      label: What's on the disc?
+      placeholder: Pearl Harbor (2001), DVD, disc 2 of 2
+    validations:
+      required: true
+  - type: textarea
+    id: wrong
+    attributes:
+      label: What did RipeLine do, and what should it have done?
+    validations:
+      required: true
+  - type: textarea
+    id: scan
+    attributes:
+      label: Scan
+      description: With the disc in the drive, run `rip-auto plan` and paste what it prints.
+      render: text

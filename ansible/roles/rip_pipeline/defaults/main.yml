@@ -1,0 +1,46 @@
+# Who runs the pipeline (their desktop login).
+rip_user: "{{ ansible_user | default(lookup('env', 'USER')) }}"
+rip_home: "/home/{{ rip_user }}"
+
+# The library Plex reads. Outside the home folder: Debian 13 home folders are
+# private (0700), so Plex couldn't read them.
+rip_library: /srv/media
+rip_movies_dir: "{{ rip_library }}/Movies"
+rip_tv_dir: "{{ rip_library }}/TV Shows"
+rip_replaced_dir: "{{ rip_library }}/Replaced"   # older copies, deleted after 14 days; NOT a Plex library folder
+
+# Encoder. Empty = pick the best one HandBrake can use on this machine:
+# qsv_h265_10bit > qsv_h265 > qsv_h264 (Intel QuickSync) > x265_10bit (CPU, slow).
+rip_encoder: ""
+# Upscale everything to 3840x2160 (4K). With QuickSync this is fine; on the CPU
+# fallback it makes every film take many hours, so it is off there unless forced.
+rip_upscale_4k: true
+rip_upscale_4k_on_cpu: false
+rip_quality: 20          # constant quality; lower = better and bigger
+rip_keep_days: 3         # raw rips/encodes go to the trash this long after being copied
+
+# Plex on this machine: its token is read from Preferences.xml so new files
+# show up (and replaced ones disappear) right away. Set false to skip.
+rip_plex_sync: true
+rip_plex_url: http://127.0.0.1:32400
+rip_plex_prefs: /var/lib/plexmediaserver/Library/Application Support/Plex Media Server/Preferences.xml
+
+# MakeMKV comes from the Snap Store (Debian has no package).
+rip_install_makemkv: true
+
+rip_packages:
+  - handbrake-cli
+  - ffmpeg
+  - inotify-tools
+  - psmisc
+  - rsync
+  - eject
+  - curl
+  - udev
+  - libglib2.0-bin
+  - python3
+  - vainfo
+  - intel-media-va-driver-non-free   # Intel video driver (non-free section)
+  - libvpl2                          # QuickSync dispatcher HandBrake uses
+  - libmfx-gen1.2                    # QuickSync runtime, Intel 11th gen (2020) and newer
+  - snapd

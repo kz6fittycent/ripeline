@@ -1,0 +1,399 @@
+#!/usr/bin/python3 -I
+"""rip-bot: control the rip pipeline from Telegram.
+
+Long-polls the bot in ~/.config/rip-encode/telegram.env (TELEGRAM_TOKEN) and
+answers only TELEGRAM_CHAT; everything else is ignored. Commands:
+
+  /status    what is ripping, encoding (with ETA), waiting, held
+  /held      discs waiting for a name or a decision
+  /name      name a movie:   /name Gladiator (2000)
+  /tv        name a TV disc: /tv Firefly 1   (season 1; add the first
+             episode number for a later disc: /tv Firefly 1 5)
+  /replace   replace SHARE's copy anyway: /replace PPL1NNE1
+  /cancel    stop the encode that is running (it stays skipped until /retry)
+  /retry     encode failed or cancelled rips again
+  /again     rip the next disc even if it was ripped before (it gets skipped otherwise)
+  /help
+
+With several discs waiting, put the disc's name first:
+  /name PPL1NNE1 The Proposal (2009)
+No brackets or quotes needed. The commands run
+`rip-publish file|replace` (the same as `rip-encode file ...` in a terminal),
+so a disc that is already encoded is copied right away.
+
+Needs its own bot: Telegram gives a bot's messages to one program only.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+HOME = Path.home()
+CONF = HOME / ".config/rip-encode"
+
+
+def _load_env(path):
+    try:
+        for line in path.read_text().splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                os.environ.setdefault(k.strip(), os.path.expandvars(v.strip().strip('"').strip("'")))
+    except FileNotFoundError:
+        pass
+
+
+_load_env(CONF / "config.env")
+_load_env(CONF / "telegram.env")
+TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
+CHAT = os.environ.get("TELEGRAM_CHAT", "")
+RIPS = Path(os.environ.get("RIPS", HOME / "Videos/RIPS"))
+OUT = Path(os.environ.get("OUT", HOME / "Videos/Encoded"))
+STATE = Path(os.environ.get("STATE", HOME / ".local/state/rip-encode"))
+PUBLISH = Path(__file__).resolve().parent / "rip-publish"
+ENCODE = Path(__file__).resolve().parent / "rip-encode"
+API = "https://api.telegram.org/bot%s/" % TOKEN
+
+COMMANDS = [("status", "What's ripping, encoding, waiting"), ("held", "Discs waiting for a name"),
+            ("name", "Name a movie: Gladiator (2000)"), ("tv", "Name a TV disc: Firefly 1"),
+            ("replace", "Replace SHARE's copy anyway: PPL1NNE1"),
+            ("cancel", "Stop the running encode"), ("retry", "Encode failed/cancelled rips again"),
+            ("again", "Rip the next disc even if ripped before"),
+            ("help", "Commands")]
+
+
+def log(msg):
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), msg, flush=True)
+
+
+def api(method, http_timeout=30, **params):
+    data = urllib.parse.urlencode({k: (json.dumps(v) if isinstance(v, (list, dict)) else v)
+                                   for k, v in params.items()}).encode()
+    with urllib.request.urlopen(API + method, data, timeout=http_timeout) as r:
+        return json.load(r)["result"]
+
+
+def say(text):
+    for i in range(0, len(text), 4000):
+        try:
+            api("sendMessage", chat_id=CHAT, text=text[i:i + 4000], disable_web_page_preview="true")
+        except Exception as e:
+            log("send failed: %s" % e)
+
+
+def jload(p):
+    try:
+        return json.loads(p.read_text())
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def rows(p):
+    try:
+        return [l.split("\t") for l in p.read_text().splitlines() if l.strip()]
+    except FileNotFoundError:
+        return []
+
+
+# ------------------------------------------------------------ pipeline state
+def hb_jobs():
+    """{source mkv: newest HandBrake log} for running encodes."""
+    r = subprocess.run(["pgrep", "-a", "-x", "HandBrakeCLI"], capture_output=True, text=True)
+    jobs = {}
+    for line in r.stdout.splitlines():
+        m = re.search(r" -i (.+?\.mkv) -o ", line)
+        if m:
+            src = Path(m.group(1))
+            logs = sorted((STATE / "logs").glob("*-%s.log" % glob_escape(src.stem)), key=lambda p: p.stat().st_mtime)
+            jobs[src] = logs[-1] if logs else None
+    return jobs
+
+
+def glob_escape(s):
+    return re.sub(r"([*?\[])", r"[\1]", s)
+
+
+def progress(logf):
+    if not logf:
+        return ""
+    with logf.open("rb") as fh:
+        fh.seek(max(0, logf.stat().st_size - 8192))
+        tail = fh.read().decode(errors="replace").replace("\r", "\n")
+    m = re.findall(r"([\d.]+) %(?: \(([\d.]+) fps, avg [\d.]+ fps, ETA (\d+)h(\d+)m(\d+)s\))?", tail)
+    if not m:
+        return ""
+    pct, fps, h, mi, s = m[-1]
+    out = "%d%%" % float(pct)
+    if h:
+        secs = int(h) * 3600 + int(mi) * 60 + int(s)
+        out += ", %dh%02dm left (done ~%s), %s fps" % (secs // 3600, secs % 3600 // 60,
+                                                      time.strftime("%-I:%M %p", time.localtime(time.time() + secs)), fps)
+    return out
+
+
+def gb(paths):
+    return sum(p.stat().st_size for p in paths if p.exists()) / 1e9
+
+
+def discs():
+    """Unpublished discs, oldest first: [(name, state text)]."""
+    published = {r[0] for r in rows(STATE / "published.tsv")}
+    done = {r[0] for r in rows(STATE / "done.tsv")}
+    failed = {r[0] for r in rows(STATE / "failed.tsv")}
+    held = jload(STATE / "held.json")
+    names = jload(STATE / "overrides.json")
+    jobs = hb_jobs()
+    found = {}
+    for root in (RIPS, OUT):
+        if root.is_dir():
+            for d in root.iterdir():
+                if d.is_dir() and d.name not in published:
+                    found[d.name] = min(found.get(d.name, 1e12), d.stat().st_mtime)
+    out = []
+    for name in sorted(found, key=found.get):
+        rd = RIPS / name
+        mkvs = sorted(rd.rglob("*.mkv")) if rd.is_dir() else []
+        if (rd / ".ripping").exists():
+            st = "💿 ripping (%.1f GB so far)" % gb(mkvs)
+        elif any(src.parent == rd or rd in src.parents for src in jobs):
+            src = next(s for s in jobs if rd in s.parents)
+            st = "🎞️ encoding %s %s" % (src.name, progress(jobs[src]))
+        elif any(str(f) not in done and str(f) not in failed for f in mkvs):
+            st = "⏳ waiting to encode"
+        elif name in held:
+            st = "✋ held: %s" % held[name]
+        elif not mkvs and not (OUT / name).is_dir():
+            continue
+        else:
+            st = "📁 encoded, copying to SHARE soon"
+        ov = names.get(name, {})
+        label = ov.get("title") or (ov.get("show") and "%s S%s" % (ov["show"], ov.get("season"))) or ""
+        out.append((name, st + (" → %s" % label if label else "")))
+    return out
+
+
+# ------------------------------------------------------------ commands
+def tidy(words):
+    """Drop the [ ] and quotes people copy from the usage line."""
+    out = []
+    for w in words:
+        w = w.strip("[]").strip('"\'“”‘’').strip("[]")
+        if w:
+            out.append(w)
+    return out
+
+
+def pick_disc(words):
+    """(disc, rest of words) or (None, error)."""
+    waiting = [n for n, _ in discs()]
+    held = list(jload(STATE / "held.json"))
+    known = list(dict.fromkeys(held + waiting))
+    if words:
+        hit = [d for d in known if d.lower() == words[0].lower()]
+        if not hit and (RIPS / words[0]).is_dir():
+            hit = [words[0]]
+        # "/name 2012 (2009)" for disc 2012: the first word is the title, not the disc,
+        # when what follows it is only a year or a season number.
+        rest = words[1:]
+        title_only = not rest or re.fullmatch(r"\(?\d{4}\)?|\d{1,2}", " ".join(rest)) is not None
+        if hit and not (title_only and len(known) == 1 and known[0] == hit[0]):
+            return hit[0], rest
+    if len(known) == 1:
+        return known[0], words
+    if not known:
+        return None, "No disc is waiting for a name."
+    return None, "Which disc? Put its name first, e.g. /name %s Gladiator (2000)\nWaiting: %s" % (known[0], ", ".join(known))
+
+
+def run_publish(*args):
+    logf = STATE / "logs" / "rip-bot-publish.log"
+    logf.parent.mkdir(parents=True, exist_ok=True)
+    fh = logf.open("a")
+    fh.write("\n%s rip-publish %s\n" % (time.strftime("%F %T"), " ".join(args)))
+    fh.flush()
+    subprocess.Popen([str(PUBLISH)] + list(args), stdout=fh, stderr=subprocess.STDOUT,
+                     stdin=subprocess.DEVNULL, start_new_session=True)
+
+
+def after_note(disc):
+    st = dict(discs()).get(disc, "")
+    if st.startswith("📁") or st.startswith("✋"):
+        return "It's already encoded, so it goes to SHARE now; you'll get the 📺 message."
+    return "It goes to SHARE about 3 minutes after the encode finishes."
+
+
+def cmd_name(words):
+    disc, rest = pick_disc(words)
+    if disc is None:
+        return rest
+    title = " ".join(rest).strip()
+    if not title:
+        return "Usage: /name Title (Year), e.g. /name Gladiator (2000)"
+    if not re.search(r"\(\d{4}\)$", title):
+        title_note = "\n(No year given: Plex's name and year are used after it matches.)"
+    else:
+        title_note = ""
+    run_publish("file", disc, "movie", title)
+    return "✅ %s → %s%s\n%s" % (disc, title, title_note, after_note(disc))
+
+
+def cmd_tv(words):
+    disc, rest = pick_disc(words)
+    if disc is None:
+        return rest
+    nums = []
+    while rest and rest[-1].isdigit() and len(nums) < 2:
+        nums.insert(0, rest.pop())
+    show = " ".join(rest).strip()
+    if not show or not nums:
+        return "Usage: /tv Show SEASON, e.g. /tv Firefly 1\n(a later disc: add its first episode number, /tv Firefly 1 5)"
+    run_publish("file", disc, "tv", show, *nums)
+    return "✅ %s → %s season %s%s\n%s" % (disc, show, nums[0], ", from episode %s" % nums[1] if len(nums) > 1 else "",
+                                          after_note(disc))
+
+
+def cmd_replace(words):
+    if not words:
+        return "Usage: /replace DISC, e.g. /replace PPL1NNE1"
+    disc, rest = pick_disc(words)
+    if disc is None:
+        return rest
+    run_publish("replace", disc)
+    return "✅ %s will replace SHARE's copy. %s" % (disc, after_note(disc))
+
+
+def cmd_cancel(words):
+    r = subprocess.run(["pgrep", "-a", "-x", "HandBrakeCLI"], capture_output=True, text=True)
+    jobs = []
+    for line in r.stdout.splitlines():
+        m = re.search(r" -i (.+?\.mkv) -o ", line)
+        if m:
+            jobs.append((int(line.split()[0]), Path(m.group(1))))
+    if not jobs:
+        return "Nothing is encoding."
+    if words:
+        want = " ".join(words).lower()
+        jobs = [j for j in jobs if want in str(j[1].relative_to(RIPS) if j[1].is_relative_to(RIPS) else j[1]).lower()]
+        if not jobs:
+            return "No running encode matches '%s'. Try /status." % " ".join(words)
+    elif len(jobs) > 1:
+        return "Several encodes are running; say which: " + ", ".join("/cancel %s" % j[1].parent.name for j in jobs)
+    names = []
+    for pid, src in jobs:
+        try:
+            os.kill(pid, 15)
+            names.append(src.parent.name + "/" + src.name)
+        except ProcessLookupError:
+            pass
+    if not names:
+        return "That encode had already finished."
+    return "⏹️ Stopping %s. It stays skipped until /retry; the next rip in the queue starts now." % ", ".join(names)
+
+
+def cmd_retry(_):
+    failed = rows(STATE / "failed.tsv")
+    if not failed:
+        return "Nothing has failed; nothing to retry."
+    r = subprocess.run([str(ENCODE), "retry"], capture_output=True, text=True)
+    if r.returncode != 0:
+        return "❌ rip-encode retry failed: %s" % (r.stderr or r.stdout).strip()[-500:]
+    gone = [Path(f[0]) for f in failed if not Path(f[0]).exists()]
+    names = ["• %s/%s (%s)" % (Path(f[0]).parent.name, Path(f[0]).name, f[2] if len(f) > 2 else "?")
+             for f in failed if Path(f[0]).exists()]
+    out = "🔁 Cleared %d failed rip(s)." % len(failed)
+    if names:
+        busy = subprocess.run(["pgrep", "-x", "HandBrakeCLI"], capture_output=True).returncode == 0
+        out += " These encode %s:\n%s" % ("after the current encode" if busy else "within a few minutes",
+                                          "\n".join(names))
+    if gone:
+        out += "\n(%d no longer on disk, dropped.)" % len(gone)
+    return out
+
+
+def cmd_again(_):
+    STATE.mkdir(parents=True, exist_ok=True)
+    (STATE / "auto-rip.again").touch()
+    return "🔂 OK: the next disc is ripped even if it was ripped before. Put it in (again)."
+
+
+def cmd_status(_):
+    ds = discs()
+    lines = ["• %s: %s" % d for d in ds] or ["Nothing ripping, encoding or waiting."]
+    if subprocess.run(["pgrep", "-x", "makemkvcon"], capture_output=True).returncode == 0 \
+            and not any("ripping" in s for _, s in ds):
+        lines.append("💿 MakeMKV is scanning a disc.")
+    return "\n".join(lines)
+
+
+def cmd_held(_):
+    held = jload(STATE / "held.json")
+    if not held:
+        return "Nothing held."
+    return "\n".join("• %s: %s" % kv for kv in held.items()) + \
+        "\n\nName one with /name DISC Title (Year), e.g. /name %s Gladiator (2000)" % next(iter(held))
+
+
+def cmd_help(_):
+    text = __doc__.split("Commands:\n")[1].split("The commands run")[0]
+    return "\n".join(l[2:] if l.startswith("  /") or l.startswith("   ") else l for l in text.splitlines()).strip()
+
+
+HANDLERS = {"status": cmd_status, "held": cmd_held, "name": cmd_name, "movie": cmd_name, "tv": cmd_tv,
+            "replace": cmd_replace, "cancel": cmd_cancel, "retry": cmd_retry, "again": cmd_again,
+            "help": cmd_help, "start": cmd_help}
+
+
+def handle(text):
+    m = re.match(r"/(\w+)(?:@\w+)?\s*(.*)", text.strip(), re.S)
+    if not m:
+        return "Commands start with /. Try /status or /help."
+    fn = HANDLERS.get(m.group(1).lower())
+    if not fn:
+        return "Unknown command. Try /help."
+    return fn(tidy(m.group(2).split()))
+
+
+def main():
+    if not TOKEN or not CHAT:
+        sys.exit("TELEGRAM_TOKEN / TELEGRAM_CHAT missing in %s" % (CONF / "telegram.env"))
+    offset_f = STATE / "bot.offset"
+    STATE.mkdir(parents=True, exist_ok=True)
+    try:
+        offset = int(offset_f.read_text())
+    except (FileNotFoundError, ValueError):
+        offset = 0
+    try:
+        api("setMyCommands", commands=[{"command": c, "description": d} for c, d in COMMANDS])
+    except Exception as e:
+        log("setMyCommands failed: %s" % e)
+    log("listening")
+    while True:
+        try:
+            updates = api("getUpdates", 70, offset=offset, timeout=50, allowed_updates=["message"])
+        except Exception as e:
+            log("poll failed: %s" % e)
+            time.sleep(15)
+            continue
+        for u in updates:
+            offset = u["update_id"] + 1
+            offset_f.write_text(str(offset))
+            msg = u.get("message") or {}
+            if str(msg.get("chat", {}).get("id")) != CHAT or str(msg.get("from", {}).get("id")) != CHAT:
+                log("ignored a message from chat %s" % msg.get("chat", {}).get("id"))
+                continue
+            text = msg.get("text") or ""
+            log("command: %s" % text[:80])
+            try:
+                reply = handle(text)
+            except Exception as e:
+                reply = "❌ %s" % e
+            say(reply)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,512 @@
+#!/usr/bin/python3 -I
+"""rip-auto: rip a DVD/Blu-ray as soon as it is inserted, then eject it.
+
+The ripped titles land in ~/Videos/RIPS/<DISC_LABEL>/, where rip-encode picks
+them up (encode -> SHARE -> Telegram).
+
+Which titles get ripped:
+  TV disc   (label has S1 / Season 2 / S01D2, or 3+ titles of 15-70 min and
+             nothing feature length): every episode-length title, skipping
+             "play all" titles and duplicate playlists.
+  Movie     the main feature: the longest title. If several titles are about
+             that long (decoy playlists, extended cuts), the one whose segments
+             play in order wins, then the biggest one. Telegram says when it
+             had to choose between lookalikes.
+
+  rip-auto watch      run the watcher (systemd user service rip-auto.service)
+  rip-auto now        rip the disc that is in the drive now, then exit
+  rip-auto plan       show what it would rip from the disc in the drive
+  rip-auto pause      stop auto-ripping until `rip-auto resume`
+  rip-auto again      rip the next disc even if it was ripped before
+Audio CDs go to `cripper rip` (FLAC) when cripper is installed next to rip-auto
+(or CRIPPER=/path/to/cripper); without it they are ignored.
+  rip-auto resume
+
+A disc whose label was ripped before (the other side of a flipper put back in,
+a disc mixed up with another) is ejected unripped, with a Telegram note;
+`rip-auto again` lets the next one through. Placeholder labels are never skipped.
+Local LLMs are unloaded while a disc is handled: with LLAMA_SWAP_URL set
+(config), llama-swap is paused as soon as a disc is detected, and rip-encode
+resumes it once nothing is left to rip or encode.
+Auto-ripping also stands aside while the MakeMKV app is open. A rip cut off by a
+shutdown or power cut is trashed at the next start and ripped again.
+"""
+import contextlib, csv, os, re, shutil, signal, subprocess, sys, time, urllib.parse, urllib.request
+from pathlib import Path
+
+
+def _load_config():
+    """Settings from ~/.config/rip-encode/config.env (KEY=value lines); real
+    environment variables win."""
+    try:
+        lines = (Path.home() / ".config/rip-encode/config.env").read_text().splitlines()
+    except OSError:
+        return
+    for l in lines:
+        l = l.strip()
+        if l and not l.startswith("#") and "=" in l:
+            k, v = l.split("=", 1)
+            os.environ.setdefault(k.strip(), v.strip().strip("'\""))
+
+
+_load_config()
+
+HOME = Path.home()
+DEV = os.environ.get("RIP_DEVICE", "/dev/sr0")
+RIPS = Path(os.environ.get("RIPS", HOME / "Videos/RIPS"))
+MAKEMKVCON = os.environ.get("MAKEMKVCON", "/snap/bin/makemkvcon")
+MINLEN = 300  # seconds; same value for info and mkv so title numbers match
+STATE = HOME / ".local/state/rip-encode"
+PAUSED = STATE / "auto-rip.paused"
+FORCE = STATE / "auto-rip.again"  # rip the next disc even if its label was ripped before
+LOGS = STATE / "logs"
+BUSY = STATE / "auto-rip.busy"  # a disc is being scanned/ripped; rip-encode keeps llama-swap paused
+LLAMA_SWAP_URL = os.environ.get("LLAMA_SWAP_URL", "").rstrip("/")
+LLAMA_MARK = STATE / "llama-swap.paused-by-rip-encode"  # shared with rip-encode, which resumes it
+ENV_FILE = HOME / ".config/rip-encode/telegram.env"
+_cr = os.environ.get("CRIPPER") or str(Path(__file__).resolve().parent / "cripper")
+CRIPPER = _cr if os.access(_cr, os.X_OK) else shutil.which("cripper")  # audio CDs; None = ignore them
+SEASON = re.compile(r"(?i)(?:^|[ _.\-])(?:s|season)[ _.\-]?(\d{1,2})(?=$|[ _.\-]|d\d)")
+
+
+def log(msg):
+    print(time.strftime("%F %T"), msg, flush=True)
+
+
+def notify(text):
+    if not ENV_FILE.exists():
+        return  # Telegram not set up
+    try:
+        env = dict(l.strip().split("=", 1) for l in ENV_FILE.read_text().splitlines() if "=" in l)
+        data = urllib.parse.urlencode({"chat_id": env["TELEGRAM_CHAT"], "text": text}).encode()
+        urllib.request.urlopen("https://api.telegram.org/bot%s/sendMessage" % env["TELEGRAM_TOKEN"], data, timeout=20)
+    except Exception as e:
+        log("telegram send failed: %s" % e)
+
+
+def hms(s):
+    return "%dh%02dm" % (s // 3600, s % 3600 // 60)
+
+
+def media():
+    """(kind, label, uuid) of the video disc in the drive, ("cd", "", tracks) for an audio CD, or None."""
+    r = subprocess.run(["udevadm", "info", "-q", "property", "-n", DEV], capture_output=True, text=True)
+    p = dict(l.split("=", 1) for l in r.stdout.splitlines() if "=" in l)
+    if p.get("ID_CDROM_MEDIA") != "1":
+        return None
+    kind = "bd" if any(k.startswith("ID_CDROM_MEDIA_BD") for k in p) else \
+           "dvd" if any(k.startswith("ID_CDROM_MEDIA_DVD") for k in p) else None
+    if not kind:
+        audio = p.get("ID_CDROM_MEDIA_TRACK_COUNT_AUDIO", "0")
+        return ("cd", "", audio) if audio.isdigit() and int(audio) > 0 else None  # None = data disc
+    return kind, p.get("ID_FS_LABEL", ""), p.get("ID_FS_UUID", "")
+
+
+# ---------------------------------------------------------------- disc info
+def parse_info(text):
+    disc, titles = {}, {}
+    for line in text.splitlines():
+        tag, _, rest = line.partition(":")
+        if tag not in ("CINFO", "TINFO"):
+            continue
+        f = next(csv.reader([rest]))
+        if tag == "CINFO":
+            disc[int(f[0])] = f[2]
+        else:
+            titles.setdefault(int(f[0]), {})[int(f[1])] = f[3]
+    out = []
+    for tid, a in sorted(titles.items()):
+        h, m, s = (int(x) for x in (a.get(9) or "0:0:0").split(":"))
+        out.append({"id": tid, "secs": h * 3600 + m * 60 + s, "bytes": int(a.get(11) or 0),
+                    "chapters": int(a.get(8) or 0), "segments": a.get(26, ""),
+                    "source": a.get(16, ""), "file": a.get(27, "")})
+    return disc, out
+
+
+def in_order(segmap):
+    """Share of segment steps that go forward: real playlists ~1.0, decoys jump around."""
+    nums = []
+    for part in segmap.split(","):
+        a, _, b = part.partition("-")
+        try:
+            nums += [int(a)] + ([int(b)] if b else [])
+        except ValueError:
+            return 0.0
+    if len(nums) < 2:
+        return 1.0
+    return sum(1 for x, y in zip(nums, nums[1:]) if y > x) / (len(nums) - 1)
+
+
+def seg_ids(segmap):
+    """Segment/clip numbers in a MakeMKV segment map ("3159,3165" or "1-4,7")."""
+    ids = set()
+    for part in segmap.split(","):
+        a, _, b = part.strip().partition("-")
+        try:
+            ids.update(range(int(a), int(b) + 1) if b else [int(a)])
+        except ValueError:
+            pass
+    return ids
+
+
+def is_play_all(long_t, eps):
+    """Is the long title a "play all" of the episodes? When segment maps are known it
+    must be built mostly from the episodes' segments: a movie disc with a bunch of
+    episode-length extras (Catching Fire: a 9-part making-of) has a feature made of
+    its own clips."""
+    if not long_t["source"]:
+        return True  # DVD: cell numbers restart in every title, so they say nothing here
+    mine, theirs = seg_ids(long_t["segments"]), set()
+    for t in eps:
+        theirs |= seg_ids(t["segments"])
+    if not mine or not theirs:
+        return True  # no segment info: fall back to the length test alone
+    return len(mine & theirs) >= 0.5 * len(mine)
+
+
+def choose(label, titles):
+    """Return (kind, [titles], note)."""
+    if not titles:
+        return None, [], "no titles of %d s or more" % MINLEN
+    longest = max(t["secs"] for t in titles)
+    long_t = max(titles, key=lambda t: (t["secs"], t["bytes"]))
+    eps = [t for t in titles if 15 * 60 <= t["secs"] <= 70 * 60]
+    # A play-all is about as long as its episodes together. 1.1, not more: The Game Plan
+    # (DVD) has a feature 1.18x the sum of its five bonus titles and was taken for TV.
+    tv = bool(SEASON.search(label)) or (len(eps) >= 3 and sorted(t["secs"] for t in titles)[-1] < 75 * 60) \
+        or (len(eps) >= 3 and longest >= 1.8 * sorted(t["secs"] for t in eps)[len(eps) // 2]
+            and longest <= 1.1 * sum(t["secs"] for t in eps) and is_play_all(long_t, eps))
+    if tv and eps:
+        med = sorted(t["secs"] for t in eps)[len(eps) // 2]
+        keep, seen = [], set()
+        for t in sorted(eps, key=lambda t: t["id"]):
+            # Blu-ray: same segment map = same video. DVD (no source playlist): cell
+            # numbers restart in every title (Gilligan: every episode is "1"), so only
+            # the same length AND exact size counts as a duplicate.
+            key = (t["source"] and t["segments"]) or (t["secs"], t["bytes"])
+            if t["secs"] > 1.8 * med or key in seen:
+                continue
+            seen.add(key)
+            keep.append(t)
+        return "tv", keep, "%d episode(s)" % len(keep)
+    cands = [t for t in titles if t["secs"] >= longest - 120]
+    best = max(cands, key=lambda t: (round(in_order(t["segments"]), 2), t["secs"], t["bytes"], t["chapters"], -t["id"]))
+    note = "main feature, %s" % hms(best["secs"])
+    if len(cands) > 1:
+        note += " (picked title %d of %d lookalikes: %s; check it)" % (
+            best["id"], len(cands), ", ".join("#%d %s" % (t["id"], t["source"] or hms(t["secs"])) for t in cands))
+    return "movie", [best], note
+
+
+def disc_info():
+    r = subprocess.run([MAKEMKVCON, "-r", "--cache=1", "--minlength=%d" % MINLEN, "info", "dev:" + DEV],
+                       capture_output=True, text=True, timeout=1800)
+    return parse_info(r.stdout), r.stdout
+
+
+def folder_name(label, disc):
+    name = disc.get(32) or label or disc.get(2) or "DISC_%s" % time.strftime("%Y%m%d_%H%M")
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip(" .") or "DISC"
+    base, n = name, 2
+    while (RIPS / name).exists():
+        name, n = "%s_%d" % (base, n), n + 1
+    return name
+
+
+# Disc labels that say nothing about the film (authoring-tool defaults), plus
+# rip-auto's own DISC_<date> fallback. A disc named like this is held for a name.
+GENERIC_LABEL = re.compile(r"(?i)^(logical[ _]?volume[ _]?id|volume[ _]?id|dvd[ _]?video|dvd[ _]?volume|dvd|"
+                           r"bd[ _]?rom|bdmv|blu[ _]?ray|bluray|video[ _]?ts|disc|disk|untitled|no[ _]?name|"
+                           r"volume|movie|feature|title|main[ _]?feature|new[ _]?volume|cdrom|disc_\d{8}_\d{4})(?:[ _]?\d{1,2})?$")
+
+
+def generic_label(disc):
+    """True when the disc name is a placeholder (LOGICAL_VOLUME_ID, DVD_VIDEO, ...)."""
+    name = re.sub(r"_\d+$", "", disc.strip()) if not re.search(r"disc_\d{8}_\d{4}$", disc, re.I) else disc
+    # Studio catalog codes like WHG0NNW1: one word, with a digit followed later by a letter.
+    code = bool(re.fullmatch(r"[A-Za-z0-9]{5,12}", name)) and bool(re.search(r"\d.*[A-Za-z]", name))
+    return bool(GENERIC_LABEL.match(name)) or bool(GENERIC_LABEL.match(disc.strip())) \
+        or not re.search(r"[A-Za-z]{2}", name) or code
+
+
+def disc_title(stems):
+    """The title name MakeMKV read from the disc (it names the files after it, e.g.
+    "The Proposal_t00.mkv"), when the volume label is only a code. "" if that is a
+    placeholder too (title_t00, B1_t01)."""
+    for stem in stems:
+        name = re.sub(r"_t\d\d$", "", stem).strip()
+        if name and not generic_label(name):
+            return name
+    return ""
+
+
+ROMAN = re.compile(r"^(i{1,3}|iv|vi{0,3}|ix|x{1,2}i{0,3})$")
+
+
+def label_words(s):
+    s = re.sub(r"_t\d\d$", "", s).lower().replace("&", " and ")
+    w = re.sub(r"[^a-z0-9]+", " ", s).split()
+    return w[1:] if w[:1] == ["the"] else w
+
+
+def coded_label(disc, stems):
+    """MakeMKV's title name when the label is that name plus 1-2 short studio/region codes
+    (F9_UPB75 -> "F9", A_TEAM_FD -> "The A-Team", PITCH_PERFECT_NA -> "Pitch Perfect").
+    "" when the label is not like that. Disc numbers (_2) and sequel numerals (_IV) are not codes."""
+    # The label itself vouches for the name here, so a short one like "F9" is fine;
+    # only true placeholders ("title") are refused.
+    title = next((t for t in (re.sub(r"_t\d\d$", "", st).strip() for st in stems) if t), "")
+    if not title or GENERIC_LABEL.match(title):
+        return ""
+    lw, tw = label_words(disc), label_words(title)
+    for k in (1, 2):
+        head, tail = lw[:-k], lw[-k:]
+        # A code has a digit (UPB75) or is 3 letters or less (FD, NA, UHD); BATMAN_BEGINS is no code.
+        if head and head == tw and all((len(w) <= 3 or re.search(r"\d", w)) and len(w) <= 6 and w not in tw
+                                       and not ROMAN.match(w) and not re.fullmatch(r"\d{1,3}|(?:19|20)\d\d", w) for w in tail):
+            return title
+    return ""
+
+
+# ---------------------------------------------------------------- ripping
+CHILD = None  # the running makemkvcon: a snap app lives in its own scope, so systemd
+              # does not stop it with rip-auto; we have to
+
+
+def on_term(signum, frame):
+    if CHILD and CHILD.poll() is None:
+        CHILD.terminate()
+        try:
+            CHILD.wait(15)
+        except subprocess.TimeoutExpired:
+            CHILD.kill()
+    sys.exit(128 + signum)
+
+
+def rip(label):
+    STATE.mkdir(parents=True, exist_ok=True)
+    LOGS.mkdir(parents=True, exist_ok=True)
+    log("disc %r detected, scanning" % label)
+    notify("🔍 Disc %s detected. Scanning it (Blu-rays can take several minutes)..." % (label or "(no label)"))
+    (disc, titles), raw = disc_info()
+    name = folder_name(label, disc)
+    logf = LOGS / ("%s-rip-%s.log" % (time.strftime("%Y%m%d-%H%M%S"), name))
+    logf.write_text(raw)
+    kind, picks, note = choose(name, titles)
+    if not picks:
+        log("nothing to rip on %s: %s" % (name, note))
+        notify("💿 Nothing ripped from %s: %s\nLog: %s" % (name, note, logf))
+        return False
+    out = RIPS / name
+    out.mkdir(parents=True)
+    marker = out / ".ripping"
+    marker.touch()
+    notify("💿 Ripping %s as %s: %s" % (name, kind.upper(), note))
+    log("ripping %s (%s): titles %s" % (name, kind, [t["id"] for t in picks]))
+    t0, bad = time.time(), []
+    for t in picks:
+        global CHILD
+        with logf.open("a") as fh:
+            CHILD = subprocess.Popen([MAKEMKVCON, "-r", "--cache=1024", "--minlength=%d" % MINLEN, "mkv",
+                                      "dev:" + DEV, str(t["id"]), str(out)], stdout=fh, stderr=subprocess.STDOUT)
+            rc = CHILD.wait()
+            CHILD = None
+        f = out / t["file"] if t["file"] else None
+        if rc != 0 or (f and not f.exists()):
+            bad.append(t["id"])
+    marker.unlink()
+    got = sorted(out.glob("*.mkv"))
+    if bad or not got:
+        notify("❌ Rip of %s had problems (titles %s failed). Got %d file(s).\nLog: %s"
+               % (name, bad or "all", len(got), logf))
+    else:
+        size = sum(f.stat().st_size for f in got) / 1e9
+        msg = "✅ Ripped %s: %d file(s), %.1f GB in %s. Encoding next." % (name, len(got), size, hms(time.time() - t0))
+        title = disc_title(f.stem for f in got) if generic_label(name) and kind == "movie" else ""
+        if title:
+            msg += ("\n\n📛 The disc label %s is only a code, so it will be named from the title on the "
+                    "disc: \"%s\" (Plex adds the year). If that's wrong:\n"
+                    "rip-encode file \"%s\" movie \"Title (Year)\"" % (name, title, name))
+        elif kind == "movie" and coded_label(name, [max(got, key=lambda f: f.stat().st_size).stem]):
+            title = coded_label(name, [max(got, key=lambda f: f.stat().st_size).stem])
+            msg += ("\n\n📛 The disc label %s ends in a code, so it will be named from the title on the "
+                    "disc: \"%s\" (Plex adds the year). If that's wrong:\n"
+                    "rip-encode file \"%s\" movie \"Title (Year)\"" % (name, title, name))
+        elif generic_label(name):
+            msg += ("\n\n⚠️ This disc has no real name, so it won't go to SHARE until you name it. "
+                    "Do it now and it is copied as soon as encoding finishes:\n"
+                    "rip-encode file \"%s\" movie \"Title (Year)\"\n"
+                    "rip-encode file \"%s\" tv \"Show\" SEASON [FIRST_EPISODE]" % (name, name))
+        notify(msg)
+    log("ripped %s: %d file(s), failed titles %s" % (name, len(got), bad))
+    return not bad
+
+
+def pause_llm():
+    """Unload the local LLMs (llama-swap pause) so a rip never shares the
+    machine with them; rip-encode resumes llama-swap when all work is done."""
+    if not LLAMA_SWAP_URL:
+        return
+    try:
+        req = urllib.request.Request(LLAMA_SWAP_URL + "/api/models/pause", method="POST")
+        urllib.request.urlopen(req, timeout=60).read()
+    except Exception as e:
+        log("could not pause llama-swap at %s: %s" % (LLAMA_SWAP_URL, e))
+        return
+    if not LLAMA_MARK.exists():
+        log("paused llama-swap: models unloaded")
+    LLAMA_MARK.touch()
+
+
+@contextlib.contextmanager
+def handling_disc():
+    STATE.mkdir(parents=True, exist_ok=True)
+    BUSY.touch()
+    try:
+        pause_llm()
+        yield
+    finally:
+        BUSY.unlink(missing_ok=True)
+
+
+def eject():
+    subprocess.run(["eject", DEV], capture_output=True)
+
+
+def gui_open():
+    # The MakeMKV app (not makemkvcon) runs as .../bin/makemkv
+    r = subprocess.run(["pgrep", "-f", r"/bin/makemkv( |$)"], capture_output=True)
+    return r.returncode == 0
+
+
+def already_ripped(label):
+    """When a disc with this label was ripped before, say when/where; else ''.
+    RIPS/<label>_2 etc. count as the same label (CARS_2 is not CARS)."""
+    if not label or generic_label(label):
+        return ""
+    same = re.compile(r"%s(?:_\d{1,2})?$" % re.escape(label))
+    try:
+        for line in (STATE / "published.tsv").read_text().splitlines():
+            f = line.split("\t")
+            if f and same.match(f[0]):
+                when = time.strftime("%Y-%m-%d %H:%M", time.localtime(int(f[3]))) if len(f) > 3 and f[3].isdigit() else "earlier"
+                return "copied to SHARE %s" % when
+    except OSError:
+        pass
+    for d in RIPS.iterdir() if RIPS.is_dir() else []:
+        if d.is_dir() and same.match(d.name) and any(d.glob("*.mkv")) and not (d / ".ripping").exists():
+            return "already in RIPS/%s" % d.name
+    try:
+        for line in (STATE / "done.tsv").read_text().splitlines():
+            if same.match(Path(line.split("\t")[0]).parent.name):
+                return "encoded earlier"
+    except OSError:
+        pass
+    return ""
+
+
+def discard_interrupted():
+    """A .ripping marker left behind at startup means the rip was cut off (shutdown,
+    power cut, crash): its files are partial. Trash the folder so the disc can be
+    ripped again cleanly under the same name."""
+    if subprocess.run(["pgrep", "-x", "makemkvcon"], capture_output=True).returncode == 0:
+        return
+    for marker in sorted(RIPS.glob("*/.ripping")):
+        d = marker.parent
+        r = subprocess.run(["gio", "trash", "--", str(d)], capture_output=True, text=True)
+        if r.returncode == 0:
+            log("discarded interrupted rip %s" % d.name)
+            notify("♻️ The rip of %s was interrupted (shutdown or power cut). The partial files went to the "
+                   "trash. If the disc is still in the drive it is ripped again now; otherwise insert it again."
+                   % d.name)
+        else:
+            log("could not trash interrupted rip %s: %s" % (d.name, r.stderr.strip()))
+
+
+def rip_cd():
+    log("audio CD detected, handing it to %s" % CRIPPER)
+    r = subprocess.run([CRIPPER, "rip"])
+    if r.returncode != 0:
+        log("cripper exited %d" % r.returncode)
+        notify("❌ CD rip failed (cripper exit %d); see journalctl --user -u rip-auto" % r.returncode)
+
+
+def watch():
+    log("watching %s" % DEV)
+    signal.signal(signal.SIGTERM, on_term)
+    BUSY.unlink(missing_ok=True)  # left over from a run that was killed
+    discard_interrupted()
+    last = None  # identity of a disc we already handled, until it is removed
+    while True:
+        m = media()
+        if m is None:
+            last = None
+        elif m != last and not PAUSED.exists() and not gui_open():
+            time.sleep(15)  # let the drive spin up and settle
+            if media() == m:
+                last = m
+                if m[0] == "cd":
+                    if CRIPPER:
+                        with handling_disc():
+                            rip_cd()
+                        eject()
+                    else:
+                        log("audio CD inserted; ignored (cripper not installed)")
+                    continue
+                seen = already_ripped(m[1])
+                if seen and not FORCE.exists():
+                    log("skipped %s: ripped before (%s)" % (m[1], seen))
+                    notify("⏭️ Skipped %s: this disc was ripped before (%s). Ejected without ripping.\n"
+                           "Other side of a flipper, or a mix-up? To rip it again anyway: rip-auto again, "
+                           "then put it back in." % (m[1], seen))
+                    eject()
+                    continue
+                FORCE.unlink(missing_ok=True)
+                try:
+                    with handling_disc():
+                        rip(m[1])
+                except Exception as e:
+                    log("rip failed: %s" % e)
+                    notify("❌ Auto-rip failed: %s" % e)
+                eject()
+        time.sleep(10)
+
+
+if __name__ == "__main__":
+    a = sys.argv[1:2]
+    if a == ["watch"]:
+        watch()
+    elif a == ["now"]:
+        m = media()
+        if not m:
+            sys.exit("no disc in %s" % DEV)
+        if m[0] == "cd":
+            if not CRIPPER:
+                sys.exit("audio CD, but cripper is not installed")
+            with handling_disc():
+                rip_cd()
+            eject()
+        else:
+            with handling_disc():
+                rip(m[1])
+            eject()
+    elif a == ["plan"]:
+        m = media()
+        if not m or m[0] == "cd":
+            sys.exit("no video disc in %s%s" % (DEV, " (audio CD: cripper rips it)" if m else ""))
+        (disc, titles), _ = disc_info()
+        name = disc.get(32) or m[1] or disc.get(2)
+        for t in titles:
+            print("#%-3d %s %6.1f GB %3d ch  %-12s %s" % (t["id"], hms(t["secs"]), t["bytes"] / 1e9,
+                                                         t["chapters"], t["source"], t["segments"][:40]))
+        kind, picks, note = choose(name, titles)
+        print("\n%s -> %s, rip titles %s: %s" % (name, kind, [t["id"] for t in picks], note))
+    elif a == ["pause"]:
+        STATE.mkdir(parents=True, exist_ok=True); PAUSED.touch(); print("auto-rip paused")
+    elif a == ["again"]:
+        STATE.mkdir(parents=True, exist_ok=True); FORCE.touch()
+        print("the next disc is ripped even if it was ripped before")
+    elif a == ["resume"]:
+        PAUSED.unlink(missing_ok=True); print("auto-rip resumed")
+    else:
+        sys.exit(__doc__)

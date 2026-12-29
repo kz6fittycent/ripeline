@@ -1,0 +1,6 @@
+[Unit]
+Description=Trash raw rips and copied encodes after a few days
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/rip-encode cleanup

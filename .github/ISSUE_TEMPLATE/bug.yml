@@ -1,0 +1,22 @@
+name: Something else doesn't work
+description: Report a bug
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Your Linux version and graphics card
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: "The end of `journalctl --user -u rip-auto -u rip-encode`. It can contain file names and server addresses, so check it first."
+      render: text

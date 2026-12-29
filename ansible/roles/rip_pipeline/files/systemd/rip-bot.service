@@ -1,0 +1,12 @@
+[Unit]
+Description=Telegram commands for the rip pipeline (/status, /name, /tv, /replace)
+After=network-online.target
+ConditionPathExists=%h/.config/rip-encode/telegram.env
+
+[Service]
+ExecStart=%h/.local/bin/rip-bot
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=default.target

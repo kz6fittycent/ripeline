@@ -1,0 +1,230 @@
+---
+# Disc in the drive -> MakeMKV rip -> HandBrake encode -> library folder -> Plex.
+# See README.md.
+
+- name: Debian 13 or newer only
+  ansible.builtin.assert:
+    that:
+      - ansible_facts.distribution == "Debian"
+      - ansible_facts.distribution_major_version | int >= 13
+    fail_msg: "This playbook is written for Debian 13 (trixie). Found {{ ansible_facts.distribution }} {{ ansible_facts.distribution_version }}."
+
+# ---------------------------------------------------------------- packages
+# Intel's video driver lives in Debian's non-free section.
+- name: Is apt configured with deb822 sources (debian.sources)?
+  ansible.builtin.stat:
+    path: /etc/apt/sources.list.d/debian.sources
+  register: rip_deb822
+
+- name: Enable contrib/non-free (debian.sources)
+  ansible.builtin.replace:
+    path: /etc/apt/sources.list.d/debian.sources
+    regexp: '^Components:(?!.*\bnon-free\b).*$'
+    replace: "Components: main contrib non-free non-free-firmware"
+  when: rip_deb822.stat.exists
+  register: rip_src1
+
+- name: Enable contrib/non-free (sources.list)
+  ansible.builtin.replace:
+    path: /etc/apt/sources.list
+    regexp: '^(deb\s+\S+\s+\S+)\s+main\s*$'
+    replace: '\1 main contrib non-free non-free-firmware'
+  when: not rip_deb822.stat.exists
+  register: rip_src2
+
+- name: Packages
+  ansible.builtin.apt:
+    name: "{{ rip_packages }}"
+    state: present
+    update_cache: "{{ rip_src1 is changed or rip_src2 is changed }}"
+    cache_valid_time: 3600
+
+# ---------------------------------------------------------------- MakeMKV (snap)
+- name: Snap core
+  ansible.builtin.command: snap install core
+  args:
+    creates: /snap/core
+  when: rip_install_makemkv
+
+- name: MakeMKV snap
+  community.general.snap:
+    name: makemkv
+    state: present
+  when: rip_install_makemkv
+
+- name: MakeMKV snap interfaces (drive access)
+  ansible.builtin.shell: |
+    set -e
+    for p in optical-drive optical-write:optical-drive removable-media process-control; do
+      plug=${p%%:*}; slot=${p#*:}; [ "$slot" = "$p" ] && slot=$plug
+      if ! snap connections makemkv | awk -v p="makemkv:$plug" '$2 == p && $3 != "-" {f=1} END {exit !f}'; then
+        snap connect "makemkv:$plug" ":$slot" 2>/dev/null && echo "CONNECTED $plug"
+      fi
+    done
+    true
+  register: rip_snapconn
+  changed_when: "'CONNECTED' in rip_snapconn.stdout"
+  when: rip_install_makemkv
+
+# ---------------------------------------------------------------- user
+# render/video: the Intel GPU (QuickSync). cdrom: the disc drive.
+- name: User can use the GPU and the disc drive
+  ansible.builtin.user:
+    name: "{{ rip_user }}"
+    groups: [render, video, cdrom]
+    append: true
+
+# Services run from boot, logged in or not.
+- name: Linger for the user
+  ansible.builtin.command: loginctl enable-linger {{ rip_user }}
+  args:
+    creates: "/var/lib/systemd/linger/{{ rip_user }}"
+
+- name: Library folders (readable by Plex)
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ rip_user }}"
+    group: "{{ rip_user }}"
+    mode: "2775"
+  loop: ["{{ rip_library }}", "{{ rip_movies_dir }}", "{{ rip_tv_dir }}", "{{ rip_replaced_dir }}"]
+
+- name: Folders in the user's home
+  ansible.builtin.file:
+    path: "{{ rip_home }}/{{ item }}"
+    state: directory
+    owner: "{{ rip_user }}"
+    group: "{{ rip_user }}"
+    mode: "0755"
+  loop: [.local/bin, .config/rip-encode, .config/systemd/user, Documents/HandBrake, Videos/RIPS, Videos/Encoded]
+
+- name: Scripts
+  ansible.builtin.copy:
+    src: "bin/{{ item }}"
+    dest: "{{ rip_home }}/.local/bin/{{ item }}"
+    owner: "{{ rip_user }}"
+    group: "{{ rip_user }}"
+    mode: "0755"
+  loop: [rip-auto, rip-encode, rip-publish, rip-bot]
+  register: rip_scripts
+
+- name: systemd user units
+  ansible.builtin.copy:
+    src: "systemd/{{ item }}"
+    dest: "{{ rip_home }}/.config/systemd/user/{{ item }}"
+    owner: "{{ rip_user }}"
+    group: "{{ rip_user }}"
+    mode: "0644"
+  loop: [rip-encode.service, rip-auto.service, rip-bot.service, rip-encode-cleanup.service, rip-encode-cleanup.timer]
+  register: rip_units
+
+- name: Settings
+  ansible.builtin.template:
+    src: config.env.j2
+    dest: "{{ rip_home }}/.config/rip-encode/config.env"
+    owner: "{{ rip_user }}"
+    group: "{{ rip_user }}"
+    mode: "0644"
+  register: rip_config
+
+# ---------------------------------------------------------------- encoder + preset
+# HandBrake only lists QuickSync encoders it can really use on this hardware.
+- name: Ask HandBrake which encoders work here
+  ansible.builtin.command: HandBrakeCLI --help
+  register: rip_hb_help
+  changed_when: false
+  failed_when: false
+
+- name: Pick the encoder
+  ansible.builtin.set_fact:
+    rip_encoder_final: >-
+      {{ rip_encoder if rip_encoder
+         else 'qsv_h265_10bit' if 'qsv_h265_10bit' in rip_hb_help.stdout
+         else 'qsv_h265' if 'qsv_h265' in rip_hb_help.stdout
+         else 'qsv_h264' if 'qsv_h264' in rip_hb_help.stdout
+         else 'x265_10bit' }}
+
+- name: HandBrake preset "4K Butter"
+  ansible.builtin.template:
+    src: preset.json.j2
+    dest: "{{ rip_home }}/Documents/HandBrake/4K Butter.json"
+    owner: "{{ rip_user }}"
+    group: "{{ rip_user }}"
+    mode: "0644"
+
+# ---------------------------------------------------------------- Plex
+- name: Plex on this machine?
+  ansible.builtin.stat:
+    path: "{{ rip_plex_prefs }}"
+  register: rip_plex_prefs_stat
+  when: rip_plex_sync
+
+- name: Read Plex's token
+  ansible.builtin.slurp:
+    src: "{{ rip_plex_prefs }}"
+  register: rip_plex_prefs_raw
+  no_log: true
+  when: rip_plex_sync and rip_plex_prefs_stat.stat.exists
+
+- name: Plex connection for the pipeline
+  ansible.builtin.copy:
+    content: |
+      PLEX_URL={{ rip_plex_url }}
+      PLEX_TOKEN={{ (rip_plex_prefs_raw.content | b64decode | regex_search('PlexOnlineToken="([^"]+)"', '\1')) | first }}
+    dest: "{{ rip_home }}/.config/rip-encode/plex.env"
+    owner: "{{ rip_user }}"
+    group: "{{ rip_user }}"
+    mode: "0600"
+  no_log: true
+  when:
+    - rip_plex_sync and rip_plex_prefs_stat.stat.exists
+    - "'PlexOnlineToken' in (rip_plex_prefs_raw.content | b64decode)"
+  register: rip_plex_env
+
+# ---------------------------------------------------------------- start
+- name: Look up the user's uid
+  ansible.builtin.getent:
+    database: passwd
+    key: "{{ rip_user }}"
+
+- name: Wait for the user's systemd (started by linger)
+  ansible.builtin.wait_for:
+    path: "/run/user/{{ ansible_facts.getent_passwd[rip_user][1] }}/bus"
+    timeout: 60
+
+# Restarting mid-encode/copy/rip loses that work (it is redone), so after
+# changes a service is only restarted when it is idle.
+- name: Enable and start the services
+  ansible.builtin.shell: |
+    set -e
+    systemctl --user daemon-reload
+    for u in rip-encode.service rip-auto.service rip-encode-cleanup.timer; do
+      if ! systemctl --user is-enabled -q "$u" 2>/dev/null; then systemctl --user enable -q "$u"; echo CHANGED; fi
+      if ! systemctl --user is-active -q "$u"; then systemctl --user start "$u"; echo CHANGED; fi
+    done
+    if [ "{{ rip_scripts is changed or rip_units is changed or rip_config is changed }}" = "True" ]; then
+      pgrep -u "$(id -u)" -f "[H]andBrakeCLI|[r]ip-publish" >/dev/null || { systemctl --user restart rip-encode.service; echo CHANGED; }
+      pgrep -u "$(id -u)" -x makemkvcon >/dev/null || { systemctl --user restart rip-auto.service; echo CHANGED; }
+    fi
+    # Telegram is optional: rip-bot only runs once ~/.config/rip-encode/telegram.env exists.
+    if ! systemctl --user is-enabled -q rip-bot.service 2>/dev/null; then systemctl --user enable -q rip-bot.service; echo CHANGED; fi
+    if [ -f "$HOME/.config/rip-encode/telegram.env" ]; then
+      if [ "{{ rip_scripts is changed or rip_units is changed }}" = "True" ] || ! systemctl --user is-active -q rip-bot.service; then
+        systemctl --user restart rip-bot.service; echo CHANGED
+      fi
+    fi
+  environment:
+    XDG_RUNTIME_DIR: "/run/user/{{ ansible_facts.getent_passwd[rip_user][1] }}"
+  become: true
+  become_user: "{{ rip_user }}"
+  register: rip_start
+  changed_when: "'CHANGED' in rip_start.stdout"
+
+- name: Summary
+  ansible.builtin.debug:
+    msg:
+      - "Encoder: {{ rip_encoder_final }}{{ '  <-- no Intel QuickSync found: encoding on the CPU is slow, and 4K upscaling is off' if rip_encoder_final.startswith('x26') else '' }}"
+      - "Library: {{ rip_movies_dir }} and {{ rip_tv_dir }} (point Plex's Movies and TV Shows libraries at these)"
+      - "Plex sync: {{ 'on' if (rip_plex_env is defined and rip_plex_env is not skipped) else 'OFF (no Plex found on this machine, or rip_plex_sync: false)' }}"
+      - "MakeMKV: open it once and enter a registration key (Blu-ray needs one after the trial; see README)."
+      - "Groups changed? Log out and back in (or reboot) before using the MakeMKV app."

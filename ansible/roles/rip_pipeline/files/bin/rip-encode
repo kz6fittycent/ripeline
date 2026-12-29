@@ -1,0 +1,346 @@
+#!/usr/bin/env bash
+# rip-encode: watch MakeMKV's output folder and encode each finished rip with
+# the HandBrake "4K Butter" preset. Raw rips are moved to the trash KEEP_DAYS
+# after a successful encode.
+#
+#   rip-encode watch     run the watcher (systemd user service rip-encode.service)
+#   rip-encode once      encode whatever is pending, then exit
+#   rip-encode cleanup   trash raw rips encoded more than KEEP_DAYS ago (timer)
+#   rip-encode retry     forget earlier failures so they are tried again
+#   rip-encode status    show the done and failed lists
+#   rip-encode held      discs not copied to SHARE yet, and why
+#   rip-encode replace DISC  replace the copy on SHARE even if not worse
+#   rip-encode file DISC movie "Title (Year)"
+#   rip-encode file DISC tv "Show" SEASON [FIRST_EPISODE]
+#                        tell it how to file a held disc, then copy it
+#
+# Finished discs are copied into the library (movies or TV folder) by
+# rip-publish; local encodes are trashed KEEP_DAYS after that copy.
+set -uo pipefail
+
+# Settings (KEY=value) from ~/.config/rip-encode/config.env; exported so
+# rip-publish sees them too. Real environment variables win.
+CONF="$HOME/.config/rip-encode/config.env"
+if [[ -r "$CONF" ]]; then
+  while IFS='=' read -r k v; do
+    [[ "$k" =~ ^[A-Z_][A-Z0-9_]*$ ]] || continue
+    v=${v%\"}; v=${v#\"}; v=${v%\'}; v=${v#\'}
+    [[ -z "${!k+x}" ]] && export "$k=$v"
+  done < "$CONF"
+fi
+
+RIPS="${RIPS:-$HOME/Videos/RIPS}"
+OUT="${OUT:-$HOME/Videos/Encoded}"
+PRESET="${PRESET:-4K Butter}"
+PRESET_FILE="${PRESET_FILE:-$HOME/Documents/HandBrake/4K Butter.json}"
+KEEP_DAYS="${KEEP_DAYS:-3}"
+STATE="$HOME/.local/state/rip-encode"
+DONE="$STATE/done.tsv"      # src  out  epoch  kept|trashed
+FAILED="$STATE/failed.tsv"  # src  epoch  reason
+LOGS="$STATE/logs"
+ENV_FILE="$HOME/.config/rip-encode/telegram.env"
+PUBLISH="$(dirname "$(readlink -f "$0")")/rip-publish"
+
+mkdir -p "$RIPS" "$OUT" "$LOGS"
+touch "$DONE" "$FAILED"
+
+log() { printf '%s %s\n' "$(date '+%F %T')" "$*"; }
+
+notify() {
+  [[ -r "$ENV_FILE" ]] || return 0
+  # shellcheck disable=SC1090
+  . "$ENV_FILE"
+  curl -s -o /dev/null --max-time 20 \
+    "https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendMessage" \
+    --data-urlencode "chat_id=${TELEGRAM_CHAT}" \
+    --data-urlencode "text=$1" || log "telegram send failed"
+}
+
+listed() { cut -f1 "$1" | grep -qxF -- "$2"; }
+
+duration() { ffprobe -v error -show_entries format=duration -of csv=p=0 "$1" 2>/dev/null | cut -d. -f1; }
+# Length of the video track alone: a broken encode can have full-length audio
+# and only seconds of video (NVENC failing while HandBrake still exits 0).
+vduration() { ffprobe -v error -select_streams v:0 -show_entries stream=duration -of csv=p=0 "$1" 2>/dev/null | cut -d. -f1; }
+
+human() { numfmt --to=iec --suffix=B "$(stat -c %s "$1")"; }
+
+# Preset: use the one saved in the HandBrake app if it exists (so edits made
+# there apply), else the exported file.
+preset_args() {
+  if grep -qF "\"PresetName\": \"$PRESET\"" "$HOME/.config/ghb/presets.json" 2>/dev/null; then
+    printf '%s\n' --preset-import-gui
+  else
+    printf '%s\n' --preset-import-file "$PRESET_FILE"
+  fi
+}
+
+# GPU memory: AI model servers can leave the encoder too little memory for 4K.
+# GPU_STOP_SNAPS (config) lists snap services to stop before encoding; they are
+# started again once the queue is empty, but only if we stopped them. Loaded
+# Ollama models are unloaded too. LLAMA_SWAP_URL (config, e.g.
+# http://127.0.0.1:8336) is a llama-swap proxy: it is paused (models unloaded,
+# requests refused) during the encode and resumed with the snaps.
+GPU_STOP_SNAPS="${GPU_STOP_SNAPS:-}"
+GEMMA_MARK="$STATE/gpu-snaps.stopped-by-rip-encode"
+LLAMA_SWAP_URL="${LLAMA_SWAP_URL:-}"
+LLAMA_MARK="$STATE/llama-swap.paused-by-rip-encode"
+
+llama_swap_pause() {
+  [[ -n "$LLAMA_SWAP_URL" ]] || return 1
+  curl -sf --max-time 60 -X POST "$LLAMA_SWAP_URL/api/models/pause" >/dev/null
+}
+
+free_gpu() {
+  local first=${GPU_STOP_SNAPS%% *}
+  if [[ -n "$LLAMA_SWAP_URL" ]]; then
+    if llama_swap_pause; then
+      [[ -e "$LLAMA_MARK" ]] || log "paused llama-swap ($LLAMA_SWAP_URL): models unloaded"
+      touch "$LLAMA_MARK"
+    else
+      log "could not pause llama-swap at $LLAMA_SWAP_URL"
+    fi
+  fi
+  if [[ -n "$first" ]] && snap services "$first" 2>/dev/null | grep -q ' active'; then
+    # shellcheck disable=SC2086
+    if sudo -n snap stop $GPU_STOP_SNAPS >/dev/null 2>&1; then
+      touch "$GEMMA_MARK"; log "stopped $GPU_STOP_SNAPS to free GPU memory"
+    else
+      log "could not stop $GPU_STOP_SNAPS (sudo?)"
+    fi
+  fi
+  local m
+  for m in $(curl -s --max-time 3 localhost:11434/api/ps | python3 -I -c '
+import json,sys
+try: print(" ".join(x["name"] for x in json.load(sys.stdin).get("models",[])))
+except Exception: pass' 2>/dev/null); do
+    curl -s --max-time 30 localhost:11434/api/generate -d "{\"model\":\"$m\",\"keep_alive\":0}" >/dev/null && log "unloaded ollama model $m"
+  done
+  sleep 3
+  nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader,nounits 2>/dev/null |
+    awk -F', ' '$3 > 500 {print "still on the GPU: " $2 " (pid " $1 ", " $3 " MiB)"}' | while read -r l; do log "$l"; done
+}
+
+# While HandBrake ($1) runs, stop the GPU_STOP_SNAPS again if something brings
+# them back (a snap refresh restarts its services).
+gpu_guard() {
+  local first=${GPU_STOP_SNAPS%% *}
+  [[ -n "$first" || -n "$LLAMA_SWAP_URL" ]] || return 0
+  ( while kill -0 "$1" 2>/dev/null; do
+      sleep 60
+      # A restarted llama-swap comes back unpaused; pausing again is harmless.
+      [[ -e "$LLAMA_MARK" ]] && llama_swap_pause
+      [[ -n "$first" ]] || continue
+      if [[ -e "$GEMMA_MARK" ]] && snap services "$first" 2>/dev/null | grep -q ' active'; then
+        # shellcheck disable=SC2086
+        sudo -n snap stop $GPU_STOP_SNAPS >/dev/null 2>&1 && log "$GPU_STOP_SNAPS came back during the encode (snap refresh?); stopped again"
+      fi
+    done ) &
+}
+
+restore_gpu() {
+  if [[ -e "$LLAMA_MARK" ]]; then
+    # rip-auto pauses llama-swap when a disc goes in; keep it paused while a
+    # disc is being scanned or ripped, or rips are still waiting to settle.
+    if [[ -e "$STATE/auto-rip.busy" ]] || compgen -G "$RIPS/*/.ripping" >/dev/null ||
+       pending | { read -r -d '' _; }; then
+      :
+    elif [[ -n "$LLAMA_SWAP_URL" ]] && curl -sf --max-time 30 -X POST "$LLAMA_SWAP_URL/api/models/resume" >/dev/null; then
+      log "resumed llama-swap"; rm -f "$LLAMA_MARK"
+    else
+      log "could not resume llama-swap at ${LLAMA_SWAP_URL:-(unset)}; run: curl -X POST <url>/api/models/resume"
+    fi
+  fi
+  [[ -e "$GEMMA_MARK" && -n "$GPU_STOP_SNAPS" ]] || return 0
+  # shellcheck disable=SC2086
+  sudo -n snap start $GPU_STOP_SNAPS >/dev/null 2>&1 && log "started $GPU_STOP_SNAPS again"
+  rm -f "$GEMMA_MARK"
+}
+
+# The preset's NVENC options with a smaller lookahead, for when the GPU is short on memory.
+small_lookahead_opts() {
+  python3 -I - "$PRESET" <<'PY'
+import json, re, sys
+def find(l):
+    for p in l:
+        if p.get("Folder"):
+            r = find(p["ChildrenArray"])
+            if r: return r
+        elif p.get("PresetName") == sys.argv[1]:
+            return p
+for f in ("%s/.config/ghb/presets.json" % __import__("os").environ["HOME"],):
+    try:
+        p = find(json.load(open(f))["PresetList"])
+    except Exception:
+        p = None
+    opts = (p or {}).get("VideoOptionExtra") or "spatial-aq=1:temporal-aq=1:aq-strength=8:rc-lookahead=32:b_ref_mode=middle"
+    print(re.sub(r"rc-lookahead=\d+", "rc-lookahead=8", opts) if "rc-lookahead" in opts else opts + ":rc-lookahead=8")
+PY
+}
+
+# Telegram the expected finish time once HandBrake's estimate has settled.
+# $1 = HandBrake log, $2 = name for the message, $3 = HandBrake's pid.
+eta_message() {
+  ( sleep 150
+    kill -0 "$3" 2>/dev/null || exit 0
+    e=$(tr '\r' '\n' < "$1" | grep -oE 'ETA [0-9]+h[0-9]+m[0-9]+s' | tail -1)
+    [[ -n "$e" ]] || exit 0
+    e=${e#ETA }; h=${e%%h*}; r=${e#*h}; m=${r%%m*}; x=${r#*m}; x=${x%s}
+    secs=$(( 10#$h * 3600 + 10#$m * 60 + 10#$x ))
+    notify "🎞️ Encoding $2: about $((10#$h))h$(printf %02d $((10#$m)))m left, done around $(date -d "+$secs sec" '+%-I:%M %p').
+Copy to SHARE starts within a minute after that."
+  ) &
+}
+
+# A rip is ready when nothing has it open and it has not changed for a minute.
+ready() {
+  local f=$1 s1 s2
+  fuser -s -- "$f" 2>/dev/null && return 1
+  (( $(date +%s) - $(stat -c %Y -- "$f") >= 60 )) || return 1
+  s1=$(stat -c %s -- "$f"); sleep 5; s2=$(stat -c %s -- "$f")
+  [[ "$s1" == "$s2" ]]
+}
+
+encode() {
+  local src=$1 rel out part logf start secs sd od
+  rel=${src#"$RIPS"/}
+  out="$OUT/${rel%.mkv}.mp4"
+  part="$out.part"
+  logf="$LOGS/$(date +%Y%m%d-%H%M%S)-$(basename "$src" .mkv).log"
+  mkdir -p "$(dirname "$out")"
+
+  if [[ -e "$out" ]]; then
+    printf '%s\t%s\t%s\n' "$src" "$(date +%s)" "output already exists" >> "$FAILED"
+    notify "⚠️ Rip skipped: $rel (Encoded/$rel already exists)"
+    return
+  fi
+
+  free_gpu
+  log "encoding $rel"
+  start=$(date +%s)
+  mapfile -t pargs < <(preset_args)
+  nice -n 10 HandBrakeCLI "${pargs[@]}" -Z "$PRESET" --format av_mp4 \
+    -i "$src" -o "$part" > "$logf" 2>&1 &
+  local hb=$!
+  eta_message "$logf" "$rel" "$hb"
+  gpu_guard "$hb"
+  wait "$hb"
+  local rc=$?
+  if (( rc != 0 )) && grep -q "out of memory" "$logf" && grep -q '"nvenc' "$PRESET_FILE"; then
+    local small; small=$(small_lookahead_opts)
+    log "NVENC out of GPU memory; retrying $rel with $small"
+    rm -f -- "$part"
+    { echo; echo "=== retry with smaller lookahead: $small"; } >> "$logf"
+    nice -n 10 HandBrakeCLI "${pargs[@]}" -Z "$PRESET" --format av_mp4 -x "$small" \
+      -i "$src" -o "$part" >> "$logf" 2>&1 &
+    hb=$!
+    eta_message "$logf" "$rel" "$hb"
+    gpu_guard "$hb"
+    wait "$hb"
+    rc=$?
+  fi
+  secs=$(( $(date +%s) - start ))
+
+  sd=$(duration "$src"); od=$(vduration "$part")
+  local nvfail; nvfail=$(tr '\r' '\n' < "$logf" | grep -c "send_frame failed")
+  if (( rc == 0 && nvfail == 0 )) && [[ -s "$part" && -n "$sd" && -n "$od" ]] && (( od * 100 >= sd * 95 )); then
+    mv -- "$part" "$out"
+    printf '%s\t%s\t%s\tkept\n' "$src" "$out" "$(date +%s)" >> "$DONE"
+    log "done $rel in ${secs}s"
+    notify "✅ Encoded: $rel
+$(human "$src") → $(human "$out") in $((secs/3600))h$(( (secs%3600)/60 ))m
+Raw rip goes to the trash in $KEEP_DAYS days."
+    publish &   # copy this disc to SHARE now if it was its last rip (rip-publish locks itself)
+  else
+    rm -f -- "$part"
+    local why="HandBrakeCLI exit $rc"
+    if (( rc == 143 )); then   # SIGTERM: /cancel or pkill
+      printf '%s\t%s\t%s\n' "$src" "$(date +%s)" "cancelled" >> "$FAILED"
+      log "cancelled $rel"
+      notify "⏹️ Encode cancelled: $rel
+It won't be encoded again until /retry (or rip-encode retry)."
+      return
+    fi
+    (( rc == 0 )) && why="video track too short or missing (${od:-?}s of ${sd:-?}s)"
+    (( nvfail > 0 )) && why="NVENC stopped accepting frames ($nvfail send_frame failures); video ${od:-?}s of ${sd:-?}s"
+    printf '%s\t%s\t%s\n' "$src" "$(date +%s)" "$why" >> "$FAILED"
+    log "FAILED $rel: $why (log $logf)"
+    notify "❌ Encode failed: $rel
+$why
+$(grep -iE 'error|fail|nvenc|cuda|qsv|vaapi' "$logf" | tail -3)
+Log: $logf
+Retry: /retry (or rip-encode retry)"
+  fi
+}
+
+# Copy finished discs to SHARE (movie or TV); see rip-publish.
+publish() { "$PUBLISH" run || log "rip-publish failed"; }
+
+pending() {
+  find "$RIPS" -type f -name '*.mkv' -print0 | sort -z |
+  while IFS= read -r -d '' f; do
+    [[ -e "$(dirname "$f")/.ripping" ]] && continue   # rip-auto is still ripping this disc
+    listed "$DONE" "$f" || listed "$FAILED" "$f" || printf '%s\0' "$f"
+  done
+}
+
+run_pending() {
+  local f again=1
+  while (( again )); do
+    again=0
+    while IFS= read -r -d '' f; do
+      if ready "$f"; then encode "$f"; again=1; fi
+    done < <(pending)
+  done
+  restore_gpu
+}
+
+cleanup() {
+  local now tmp src out when st
+  now=$(date +%s); tmp=$(mktemp "$STATE/done.XXXX")
+  while IFS=$'\t' read -r src out when st; do
+    if [[ "$st" == kept ]] && (( now - when >= KEEP_DAYS * 86400 )); then
+      if [[ -f "$out" && -f "$src" ]]; then
+        gio trash -- "$src" && st=trashed && log "trashed $src"
+        [[ "$(dirname "$src")" != "$RIPS" ]] &&
+          rmdir --ignore-fail-on-non-empty -- "$(dirname "$src")" 2>/dev/null
+      elif [[ ! -f "$src" ]]; then
+        st=trashed
+      fi
+    fi
+    printf '%s\t%s\t%s\t%s\n' "$src" "$out" "$when" "$st" >> "$tmp"
+  done < "$DONE"
+  mv -- "$tmp" "$DONE"
+}
+
+case "${1:-}" in
+  watch)
+    # Leftover partial encodes from an interrupted run start over.
+    find "$OUT" -type f -name '*.part' -delete
+    log "watching $RIPS"
+    # Each finished encode kicks a copy right away; this loop is the backstop
+    # (every 30 s, so a disc never waits on the rest of the encode queue).
+    ( while sleep 30; do publish; done ) &
+    run_pending
+    publish
+    # Re-scan on any finished write; also every 2 min (so finished discs reach SHARE quickly).
+    while true; do
+      inotifywait -q -r -t 120 -e close_write,moved_to "$RIPS" >/dev/null 2>&1
+      sleep 70   # past the one-minute "unchanged" check
+      run_pending
+      publish
+    done
+    ;;
+  once)    run_pending; publish ;;
+  cleanup) cleanup; "$PUBLISH" cleanup ;;
+  file)    shift; "$PUBLISH" file "$@" ;;
+  replace) shift; "$PUBLISH" replace "$@" ;;
+  held)    "$PUBLISH" held ;;
+  retry)   : > "$FAILED"; log "failure list cleared"
+           # Restart to re-scan now, but never mid-encode: that would kill it.
+           # While encoding, the watcher picks the rip up when the encode ends.
+           pgrep -x HandBrakeCLI >/dev/null || systemctl --user restart rip-encode.service 2>/dev/null || true ;;
+  status)  echo "== done";   column -t -s$'\t' "$DONE"
+           echo "== failed"; column -t -s$'\t' "$FAILED" ;;
+  *) sed -n '2,20p' "$0"; exit 2 ;;
+esac
