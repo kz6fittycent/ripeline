@@ -1,0 +1,326 @@
+#!/usr/bin/python3 -I
+"""RipeLine: put in a disc, watch the movie.
+
+  ripeline                 what it is doing, and what needs you
+  ripeline doctor          check the setup
+  ripeline start           watch the drive, now and every time you log in
+  ripeline stop            stop watching, also after the next login
+
+Discs
+  ripeline plan            show what it would copy from the disc in the drive
+  ripeline now             copy the disc in the drive and eject it
+  ripeline again           copy the next disc even if it was copied before
+  ripeline pause           leave new discs alone; `ripeline resume` to go on
+
+When it isn't sure
+  ripeline held            discs that wait for you, and why
+  ripeline file DISC movie "Title (Year)"
+  ripeline file DISC tv "Show" SEASON [FIRST_EPISODE]
+  ripeline replace DISC    use the new copy even if it isn't better
+  ripeline retry           try failed conversions again
+
+Settings
+  ripeline key KEY         your MakeMKV key (Blu-rays need one after the trial)
+  ripeline set             show the settings
+  ripeline set library FOLDER
+  ripeline set quality 20          lower is better and bigger
+  ripeline set upscale on|off      enlarge everything to 4K
+  ripeline set encoder auto|NAME
+"""
+import fcntl
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+SNAP = Path(os.environ["SNAP"])
+REAL_HOME = Path(os.environ["SNAP_REAL_HOME"])
+# Settings and state stay in one place across updates, so not in $SNAP_USER_DATA.
+HOME = Path(os.environ["SNAP_USER_COMMON"])
+CONFIG = HOME / ".config/rip-encode/config.env"
+SETTINGS = HOME / ".config/ripeline.json"
+STATE = HOME / ".local/state/rip-encode"
+PRESET = HOME / ".config/rip-encode/preset.json"
+AUTOSTART = Path(os.environ["SNAP_USER_DATA"]) / ".config/autostart/ripeline.desktop"
+LOCK = STATE / "ripeline.lock"
+LOG = STATE / "ripeline.log"
+BIN = SNAP / "bin"
+BASE = REAL_HOME / "Videos/RipeLine"
+DEFAULTS = {"library": str(BASE / "Library"), "quality": 20, "upscale": False, "encoder": "auto"}
+ENCODERS = ("qsv_h265_10bit", "qsv_h265", "nvenc_h265_10bit", "nvenc_h265", "x265_10bit")
+
+
+def settings():
+    try:
+        saved = json.loads(SETTINGS.read_text())
+    except (OSError, ValueError):
+        saved = {}
+    return {**DEFAULTS, **{k: v for k, v in saved.items() if k in DEFAULTS}}
+
+
+def environment():
+    triplet = "x86_64-linux-gnu"
+    env = dict(os.environ)
+    env.update(
+        HOME=str(HOME),
+        PATH=":".join(str(SNAP / p) for p in ("bin", "usr/sbin", "usr/bin", "sbin")) + ":" + env.get("PATH", ""),
+        LD_LIBRARY_PATH=":".join([str(SNAP / "usr/lib" / triplet), str(SNAP / "usr/lib"),
+                                  "/var/lib/snapd/lib/gl", env.get("LD_LIBRARY_PATH", "")]).strip(":"),
+        LIBVA_DRIVERS_PATH=str(SNAP / "usr/lib" / triplet / "dri"),
+        MAKEMKVCON=str(BIN / "makemkvcon"),
+        PRESET_FILE=str(PRESET),
+        PYTHONDONTWRITEBYTECODE="1",
+    )
+    return env
+
+
+def usable_encoders():
+    """HandBrake lists a hardware encoder only when the hardware can really use it."""
+    r = subprocess.run(["HandBrakeCLI", "--help"], env=environment(), capture_output=True, text=True)
+    return set(re.findall(r"^\s+(\w+)$", r.stdout, re.M))
+
+
+def pick_encoder(wanted):
+    have = usable_encoders()
+    if wanted != "auto" and wanted in have:
+        return wanted
+    return next((e for e in ENCODERS if e in have), "x265_10bit")
+
+
+def prepare():
+    """Write the pipeline's config and HandBrake preset from the settings."""
+    s = settings()
+    for d in (STATE, CONFIG.parent, BASE / "Rips", BASE / "Encoded"):
+        d.mkdir(parents=True, exist_ok=True)
+    library = Path(s["library"])
+    if library == Path(DEFAULTS["library"]):
+        library.mkdir(parents=True, exist_ok=True)
+    CONFIG.write_text("# Written by RipeLine. Change it with: ripeline set\n"
+                      "RIPS=%s\nOUT=%s\nSHARE=%s\n" % (BASE / "Rips", BASE / "Encoded", library))
+    encoder = pick_encoder(s["encoder"])
+    preset = json.loads((SNAP / "share/preset.json").read_text())
+    p = preset["PresetList"][0]
+    p.update(VideoEncoder=encoder, VideoQualitySlider=float(s["quality"]), VideoOptionExtra="",
+             VideoPreset="quality" if encoder.startswith("qsv") else "slow" if encoder.startswith("nvenc") else "medium",
+             PictureAllowUpscaling=bool(s["upscale"]))
+    if not s["upscale"]:
+        p["PicturePAR"] = "auto"  # keep a DVD's 480 lines; the player stretches them to widescreen
+    PRESET.write_text(json.dumps(preset, indent=2))
+    return s, encoder
+
+
+def script(name, *args):
+    return subprocess.run([str(BIN / name), *args], env=environment()).returncode
+
+
+def running():
+    """The watcher's process id, or None."""
+    try:
+        with open(LOCK) as f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except OSError:
+                return int(f.read().strip() or 0) or None
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def run():
+    """Watch for discs and convert them, until told to stop."""
+    STATE.mkdir(parents=True, exist_ok=True)
+    lock = open(LOCK, "a+")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return 0  # already running
+    lock.truncate(0)
+    lock.write(str(os.getpid()))
+    lock.flush()
+    prepare()
+    children = {}
+
+    def stop(signum, _frame):
+        for p in children.values():
+            try:
+                os.killpg(p.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        for p in children.values():
+            try:
+                p.wait(20)
+            except subprocess.TimeoutExpired:
+                os.killpg(p.pid, signal.SIGKILL)
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    started, cleaned = {}, 0
+    while True:
+        for name in ("rip-encode", "rip-auto"):
+            p = children.get(name)
+            if (p is None or p.poll() is not None) and time.time() - started.get(name, 0) > 60:
+                started[name] = time.time()
+                children[name] = subprocess.Popen([str(BIN / name), "watch"], env=environment(), start_new_session=True)
+        if time.time() - cleaned > 86400:
+            cleaned = time.time()
+            script("rip-encode", "cleanup")
+        time.sleep(5)
+
+
+def start():
+    AUTOSTART.parent.mkdir(parents=True, exist_ok=True)
+    AUTOSTART.write_text("[Desktop Entry]\nType=Application\nName=RipeLine\nExec=ripeline run\n")
+    if running():
+        print("RipeLine is already watching the drive.")
+        return 0
+    STATE.mkdir(parents=True, exist_ok=True)
+    with open(LOG, "a") as out:
+        subprocess.Popen([str(BIN / "ripeline"), "run"], stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+                         start_new_session=True)
+    for _ in range(40):
+        if running():
+            print("RipeLine is watching the drive. Put in a disc.")
+            return 0
+        time.sleep(0.25)
+    print("RipeLine did not start. See %s" % LOG, file=sys.stderr)
+    return 1
+
+
+def stop():
+    AUTOSTART.unlink(missing_ok=True)
+    pid = running()
+    if not pid:
+        print("RipeLine is not running.")
+        return 0
+    os.kill(pid, signal.SIGTERM)
+    for _ in range(100):
+        if not running():
+            print("RipeLine has stopped.")
+            return 0
+        time.sleep(0.25)
+    print("RipeLine is still stopping. Try again in a moment.", file=sys.stderr)
+    return 1
+
+
+def connected(plug):
+    return subprocess.run(["snapctl", "is-connected", plug], capture_output=True).returncode == 0
+
+
+def doctor():
+    s, encoder = prepare()
+    ok = True
+
+    def line(good, text, fix=""):
+        nonlocal ok
+        ok = ok and good
+        print(("  ok    " if good else "  FIX   ") + text)
+        if fix and not good:
+            print("        " + fix)
+
+    line(connected("makemkv-cli"), "MakeMKV", "sudo snap install makemkv && sudo snap connect ripeline:makemkv-cli makemkv:makemkv-cli")
+    line(connected("optical-drive"), "Reading discs", "sudo snap connect ripeline:optical-drive")
+    line(connected("optical-write"), "Controlling the drive", "sudo snap connect ripeline:optical-write")
+    line(connected("hardware-observe"), "Finding the drive", "sudo snap connect ripeline:hardware-observe")
+    drives = sorted(Path("/dev").glob("sr[0-9]*"))
+    line(bool(drives), "Drive: " + (", ".join(map(str, drives)) or "none found"), "Connect a DVD or Blu-ray drive.")
+    library = Path(s["library"])
+    line(library.is_dir() and os.access(library, os.W_OK), "Library: %s" % library,
+         "Can't write there. For a folder under /media or /mnt: sudo snap connect ripeline:removable-media")
+    print("  ok    Converting with %s%s" % (encoder, " (on the processor, so it is slow)" if encoder.startswith("x26") else ""))
+    print("\nEverything is ready." if ok else "\nRun the commands under FIX, then: ripeline doctor")
+    return 0 if ok else 1
+
+
+def status():
+    print("RipeLine is %s." % ("watching the drive" if running() else "not running. Start it with: ripeline start"))
+    if (STATE / "auto-rip.paused").exists():
+        print("New discs are left alone until: ripeline resume")
+    rips = BASE / "Rips"
+    for m in sorted(rips.glob("*/.ripping")):
+        size = sum(f.stat().st_size for f in m.parent.glob("*.mkv")) / 1e9
+        print("Copying %s: %.1f GB so far" % (m.parent.name, size))
+    for p in sorted((BASE / "Encoded").rglob("*.part")):
+        print("Converting %s" % p.parent.name)
+    try:
+        held = json.loads((STATE / "held.json").read_text())
+    except (OSError, ValueError):
+        held = {}
+    if held:
+        print("\nNeeds you:")
+        for disc, why in held.items():
+            print("  %s: %s" % (disc, why))
+        print("  Name one with: ripeline file DISC movie \"Title (Year)\"")
+    try:
+        failed = [l.split("\t") for l in (STATE / "failed.tsv").read_text().splitlines() if l]
+    except OSError:
+        failed = []
+    if failed:
+        print("\nFailed:")
+        for f in failed:
+            print("  %s: %s" % (Path(f[0]).parent.name, f[-1]))
+        print("  Try again with: ripeline retry")
+    return 0
+
+
+def change(args):
+    s = settings()
+    if not args:
+        for k, v in s.items():
+            print("%-8s %s" % (k, {True: "on", False: "off"}.get(v, v) if isinstance(v, bool) else v))
+        return 0
+    if len(args) != 2 or args[0] not in DEFAULTS:
+        sys.exit(__doc__)
+    key, value = args
+    if key == "library":
+        value = os.path.abspath(value)
+        if "\n" in value or not os.path.isdir(value):
+            sys.exit("No such folder, or RipeLine may not open it: %s\n"
+                     "For a folder under /media or /mnt: sudo snap connect ripeline:removable-media" % value)
+    elif key == "quality":
+        if not value.isdigit() or not 10 <= int(value) <= 35:
+            sys.exit("Quality is a number from 10 (best) to 35 (smallest).")
+        value = int(value)
+    elif key == "upscale":
+        if value not in ("on", "off"):
+            sys.exit("Say on or off.")
+        value = value == "on"
+    elif value != "auto" and value not in usable_encoders():
+        sys.exit("This computer can't use %s. It can use: %s" % (value, ", ".join(e for e in ENCODERS if e in usable_encoders())))
+    s[key] = value
+    SETTINGS.parent.mkdir(parents=True, exist_ok=True)
+    SETTINGS.write_text(json.dumps(s, indent=2))
+    prepare()
+    print("Saved." + (" It counts after: ripeline stop && ripeline start" if key == "library" and running() else ""))
+    return 0
+
+
+def main(args):
+    os.environ.update(environment())
+    cmd, rest = (args[0], args[1:]) if args else ("status", [])
+    if cmd in ("plan", "now", "again", "pause", "resume"):
+        prepare()
+        return script("rip-auto", cmd)
+    if cmd in ("held", "file", "replace", "retry"):
+        prepare()
+        return script("rip-encode", cmd, *rest)
+    if cmd == "key" and len(rest) == 1:
+        return script("makemkvcon", "reg", rest[0])
+    if cmd == "set":
+        return change(rest)
+    simple = {"status": status, "doctor": doctor, "start": start, "stop": stop, "run": run}
+    if cmd in simple and not rest:
+        return simple[cmd]()
+    if cmd == "--version":
+        print("ripeline", os.environ.get("SNAP_VERSION", ""))
+        return 0
+    print(__doc__)
+    return 0 if cmd in ("help", "--help", "-h") else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

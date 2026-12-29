@@ -1,0 +1,94 @@
+name: Snap Builds
+
+# Builds and checks the snap. A push to main with a new version in
+# snap/snapcraft.yaml also goes to the edge channel, once publishing is on:
+#   secret    SNAPCRAFT_STORE_CREDENTIALS   snapcraft export-login --snaps ripeline --acls package_push,package_release -
+#   variable  RIPELINE_STORE_PUBLISH        true
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "docs/**", "store/**", ".github/ISSUE_TEMPLATE/**"]
+  pull_request:
+    branches: [main]
+    paths-ignore: ["**.md", "docs/**", "store/**", ".github/ISSUE_TEMPLATE/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: snap-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    outputs:
+      snap: ${{ steps.build.outputs.snap }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build
+        id: build
+        uses: snapcore/action-build@v1
+        with:
+          snapcraft-args: pack
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ripeline-snap
+          path: ${{ steps.build.outputs.snap }}
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Store review
+        uses: diddlesnaps/snapcraft-review-action@v1
+        with:
+          snap: ${{ steps.build.outputs.snap }}
+          isClassic: "false"
+
+      - name: Install it and check that it starts
+        env:
+          SNAP_FILE: ${{ steps.build.outputs.snap }}
+        run: |
+          sudo snap install --dangerous "$SNAP_FILE"
+          bash .github/tests/smoke-test.sh
+
+  publish-edge:
+    needs: build
+    if: vars.RIPELINE_STORE_PUBLISH == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Is this version already in the store?
+        id: check
+        run: |
+          version="$(grep -m1 -oP '^version: "\K[^"]+' snap/snapcraft.yaml)"
+          status="$(curl -sS --retry 5 --retry-all-errors -o info.json -w '%{http_code}' \
+            -H 'Snap-Device-Series: 16' "https://api.snapcraft.io/v2/snaps/info/ripeline?fields=version")"
+          case "$status" in
+            200) published="$(jq -r '."channel-map"[].version' info.json)" ;;
+            404) published="" ;;
+            *) echo "::error::The store answered ${status}"; exit 1 ;;
+          esac
+          if grep -qxF "$version" <<< "$published"; then
+            echo "::notice::${version} is already in the store. Raise the version to release."
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/download-artifact@v8
+        if: steps.check.outputs.new == 'true'
+        with:
+          name: ripeline-snap
+
+      - name: Upload to edge
+        if: steps.check.outputs.new == 'true'
+        env:
+          SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
+        run: |
+          sudo snap install snapcraft --classic
+          snapcraft upload ./*.snap --release=edge

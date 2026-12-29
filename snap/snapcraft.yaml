@@ -1,0 +1,207 @@
+name: ripeline
+base: core24
+version: "0.1.0"
+title: RipeLine
+summary: Put in a disc. Watch the movie.
+description: |
+  RipeLine turns your DVDs and Blu-rays into a library you can watch on any
+  screen in the house. Put in a disc and walk away: it finds the movie or the
+  episodes, copies them, converts them, names them and ejects the disc.
+
+  This is an early version, used from the terminal. The app with windows and
+  buttons is still being made.
+
+  - Picks the main film, or every episode on a TV disc.
+  - Converts to H.265 on an Intel or NVIDIA graphics card, or on the processor.
+  - Names files the way Plex and Jellyfin expect.
+  - Asks when it isn't sure, instead of filing a disc wrongly.
+
+  RipeLine uses MakeMKV, which is a separate snap with its own license.
+  Blu-rays need a MakeMKV key after the trial.
+
+  To begin:
+    ripeline doctor     check the setup, and what to do about it
+    ripeline start      watch the drive, now and every time you log in
+    ripeline            see what it is doing
+
+  Copy only discs you own, and check the law where you live.
+license: GPL-3.0-or-later AND GPL-2.0-only
+website: https://github.com/kz6fittycent/ripeline
+source-code: https://github.com/kz6fittycent/ripeline
+issues: https://github.com/kz6fittycent/ripeline/issues
+contact: https://github.com/kz6fittycent/ripeline/issues
+donation:
+  - https://ko-fi.com/kz6fittycent
+  - https://www.patreon.com/kz6fittycent
+icon: snap/local/ripeline.png
+grade: devel
+confinement: strict
+compression: lzo
+
+platforms:
+  amd64:
+
+plugs:
+  # MakeMKV is not part of RipeLine. Its files come from its own snap.
+  makemkv-cli:
+    interface: content
+    content: makemkv-cli-core22
+    target: $SNAP/makemkv
+    default-provider: makemkv
+  # MakeMKV sends the drive commands that a read-only connection refuses.
+  optical-write:
+    interface: optical-drive
+    write: true
+
+layout:
+  /usr/share/MakeMKV:
+    symlink: $SNAP/makemkv/usr/share/MakeMKV.dist
+
+apps:
+  ripeline:
+    command: bin/ripeline
+    autostart: ripeline.desktop
+    plugs:
+      - desktop
+      - hardware-observe
+      - home
+      - makemkv-cli
+      - network
+      - opengl
+      - optical-drive
+      - optical-write
+      - removable-media
+
+parts:
+  rust-toolchain:
+    plugin: nil
+    build-environment:
+      - PATH: $HOME/.cargo/bin${PATH:+:$PATH}
+    build-packages: [rustup, libssl-dev, pkg-config]
+    override-build: |
+      rustup default stable
+      cargo install cargo-c
+
+  # HandBrakeCLI only, with Intel and NVIDIA encoding.
+  handbrake:
+    after: [rust-toolchain]
+    plugin: nil
+    source: https://github.com/HandBrake/HandBrake.git
+    source-tag: "1.12.0"
+    source-depth: 1
+    build-environment:
+      - PATH: $HOME/.cargo/bin${PATH:+:$PATH}
+    override-pull: |
+      craftctl default
+      # The 13.1 headers need NVIDIA driver 610 or later; 13.0 works from 570.
+      git apply "$CRAFT_PROJECT_DIR/snap/local/nvenc-13.0-headers.patch"
+    override-build: |
+      cd "$CRAFT_PART_SRC"
+      ./configure --prefix=/usr --build="$CRAFT_PART_BUILD/out" --disable-gtk \
+        --enable-qsv --enable-nvenc --enable-nvdec --launch-jobs="$CRAFT_PARALLEL_BUILD_COUNT" --launch
+      install -Dm755 "$CRAFT_PART_BUILD/out/HandBrakeCLI" "$CRAFT_PART_INSTALL/usr/bin/HandBrakeCLI"
+      install -Dm644 COPYING "$CRAFT_PART_INSTALL/usr/share/doc/handbrake/COPYING"
+    build-packages:
+      - autoconf
+      - automake
+      - build-essential
+      - clang
+      - cmake
+      - git
+      - libass-dev
+      - libbz2-dev
+      - libdrm-dev
+      - libfontconfig-dev
+      - libfreetype-dev
+      - libfribidi-dev
+      - libharfbuzz-dev
+      - libjansson-dev
+      - liblzma-dev
+      - libmp3lame-dev
+      - libnuma-dev
+      - libogg-dev
+      - libopus-dev
+      - libsamplerate0-dev
+      - libspeex-dev
+      - libtheora-dev
+      - libtool
+      - libtool-bin
+      - libturbojpeg0-dev
+      - libva-dev
+      - libvorbis-dev
+      - libvpx-dev
+      - libx264-dev
+      - libxml2-dev
+      - m4
+      - make
+      - meson
+      - nasm
+      - ninja-build
+      - patch
+      - python3
+      - zlib1g-dev
+    stage-packages:
+      - libass9
+      - libjansson4
+      - libmp3lame0
+      - libnuma1
+      - libopus0
+      - libspeex1
+      - libtheora0
+      - libturbojpeg
+      - libva-drm2
+      - libva2
+      - libvorbis0a
+      - libvorbisenc2
+      - libvpx9
+      - libx264-164
+      - libxml2
+      # Intel QuickSync: the video driver, and the runtime for 11th gen and newer
+      - intel-media-va-driver-non-free
+      - libmfx-gen1.2
+
+  # The scripts read lengths, codecs and resolutions with ffprobe.
+  ffprobe:
+    plugin: autotools
+    source: https://github.com/FFmpeg/FFmpeg.git
+    source-tag: n8.0
+    source-depth: 1
+    autotools-configure-parameters:
+      - --prefix=/usr
+      - --disable-autodetect
+      - --disable-debug
+      - --disable-doc
+      - --disable-encoders
+      - --disable-ffmpeg
+      - --disable-ffplay
+      - --disable-network
+      - --enable-zlib
+    build-packages: [nasm, pkg-config, zlib1g-dev]
+    prime: [usr/bin/ffprobe]
+
+  # The same scripts the Ansible install uses, kept in one place.
+  pipeline:
+    plugin: nil
+    source: ansible/roles/rip_pipeline/files
+    source-type: local
+    override-build: |
+      install -Dm755 -t "$CRAFT_PART_INSTALL/bin" bin/rip-auto bin/rip-encode bin/rip-publish
+      # Hints name the command people have here.
+      sed -i -E 's/rip-encode (file|replace|retry)\b/ripeline \1/g; s/rip-auto again/ripeline again/g; s/ \(or ripeline retry\)//; s#/retry\b#ripeline retry#g' \
+        "$CRAFT_PART_INSTALL"/bin/rip-*
+      install -Dm644 "4K Butter.json" "$CRAFT_PART_INSTALL/share/preset.json"
+    stage-packages:
+      - bsdextrautils
+      - curl
+      - eject
+      - inotify-tools
+      - libglib2.0-bin
+      - psmisc
+      - rsync
+
+  app:
+    plugin: nil
+    source: snap/local
+    source-type: local
+    override-build: |
+      install -Dm755 -t "$CRAFT_PART_INSTALL/bin" ripeline makemkvcon

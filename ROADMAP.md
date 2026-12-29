@@ -94,14 +94,18 @@ copied from sources whose license allows it.
 
 ### 4. Snap
 
-- [ ] Strict confinement, `core22` to match the MakeMKV snap
-- [ ] MakeMKV through a content interface, so RipeLine doesn't redistribute it
-- [ ] HandBrake and hardware encoding (Intel, NVIDIA, CPU fallback) inside the snap
+- [x] Strict confinement on `core24` (MakeMKV's `core22` build scans a DVD there; tested 2026-12-29)
+- [x] MakeMKV through a content interface, so RipeLine doesn't redistribute it
+- [x] HandBrake inside the snap, tested on the processor
+- [ ] Hardware encoding inside the snap, tested on Intel and on NVIDIA
+- [x] First version for the terminal: a video goes from rip to library
+- [ ] Rip a real disc with it
 - [ ] Background service and disc detection under confinement
 - [ ] Library on a local folder, a removable drive or a network share
 - [ ] Store requests: automatic connection to the MakeMKV snap, and drive write access
 
-**Proposed change to the MakeMKV snap** (tested 2026-12-29: a DVD title ripped through it was identical to a normal rip; to be agreed with its maintainer):
+**Proposed change to the MakeMKV snap** (tested 2026-12-29: a DVD title ripped through it was identical to a normal rip; proposed in
+[makemkv#44](https://github.com/diddlesnaps/makemkv/pull/44)):
 
 ```yaml
 slots:

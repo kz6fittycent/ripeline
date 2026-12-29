@@ -1,0 +1,9 @@
+#!/bin/sh
+# Runs makemkvcon from the MakeMKV snap, shared through the makemkv-cli plug.
+M=$SNAP/makemkv
+if [ ! -x "$M/usr/bin/makemkvcon" ]; then
+  echo "MakeMKV is not connected. Run: ripeline doctor" >&2
+  exit 1
+fi
+export LD_LIBRARY_PATH="$M/usr/lib:$M/usr/lib/x86_64-linux-gnu:$M/lib/x86_64-linux-gnu"
+exec "$M/usr/bin/makemkvcon" "$@"
