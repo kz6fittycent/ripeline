@@ -201,6 +201,39 @@ def choose(label, titles):
     return "movie", [best], note
 
 
+def choose_known(titles, tv):
+    """The episodes TheDiscDb knows on this disc, plus any title that could be one it has no answer for."""
+    known = [t for t in titles if str(t["id"]) in tv["episodes"]]
+    lengths = sorted(t["secs"] for t in known)
+    middle = lengths[len(lengths) // 2]
+    settled = set(tv["episodes"]) | set(tv["extras"]) | set(tv["repeats"])
+    maybe = [t for t in titles if str(t["id"]) not in settled and t["secs"] >= 15 * 60
+             and 0.6 * middle <= t["secs"] <= 1.8 * middle and t["secs"] not in lengths]
+    note = "%s, %d episode(s)" % (tv["show"], len(known))
+    return "tv", known + maybe, note + (" and %d unknown title(s)" % len(maybe) if maybe else "")
+
+
+def known_tv(titles):
+    """What TheDiscDb says about a TV disc; {} when it doesn't know it or can't be asked."""
+    if os.environ.get("FILM_NAMES") != "lookup" or not titles:
+        return {}
+    try:
+        r = subprocess.run([str(Path(__file__).resolve().with_name("rip-name")), "tv",
+                            json.dumps({t["id"]: [t["bytes"], t["secs"]] for t in titles})],
+                           capture_output=True, text=True, timeout=300)
+        answer = json.loads(r.stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        answer = {"retry": str(e)}
+    if "retry" in answer:
+        log("could not look up the disc: %s" % answer["retry"])
+    return answer if answer.get("episodes") else {}
+
+
+def pick_titles(name, titles):
+    tv = known_tv(titles)
+    return choose_known(titles, tv) if tv else choose(name, titles)
+
+
 class NeedsKey(Exception):
     pass
 
@@ -327,7 +360,7 @@ def rip(label):
     name = folder_name(label, disc)
     logf = LOGS / ("%s-rip-%s.log" % (time.strftime("%Y%m%d-%H%M%S"), name))
     logf.write_text(raw)
-    kind, picks, note = choose(name, titles)
+    kind, picks, note = pick_titles(name, titles)
     if not picks:
         log("nothing to rip on %s: %s" % (name, note))
         problem(name, note)
@@ -576,7 +609,7 @@ if __name__ == "__main__":
         for t in titles:
             print("#%-3d %s %6.1f GB %3d ch  %-12s %s" % (t["id"], hms(t["secs"]), t["bytes"] / 1e9,
                                                          t["chapters"], t["source"], t["segments"][:40]))
-        kind, picks, note = choose(name, titles)
+        kind, picks, note = pick_titles(name, titles)
         print("\n%s -> %s, rip titles %s: %s" % (name, kind, [t["id"] for t in picks], note))
     elif a == ["pause"]:
         STATE.mkdir(parents=True, exist_ok=True); PAUSED.touch(); print("auto-rip paused")

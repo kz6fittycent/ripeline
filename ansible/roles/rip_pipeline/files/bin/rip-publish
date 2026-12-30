@@ -270,6 +270,7 @@ def coded_label(disc, stems):
 # Empty: keep the disc's name, for setups where Plex corrects it afterwards.
 FILM_NAMES = os.environ.get("FILM_NAMES", "")
 DISCS = STATE / "discs.json"              # disc -> exact size and length of its titles, from rip-auto
+SHOWS = STATE / "show-names.json"         # disc -> its episodes, from the lookup
 GUESSES = STATE / "film-names.json"       # disc -> what the lookup said
 
 
@@ -301,9 +302,53 @@ def film_name(disc, name, longest, seconds):
     return "", "which film is this?"
 
 
+def known_episodes(disc, files):
+    """[(file, dest path)] for a TV disc that TheDiscDb knows, else []."""
+    titles = {f.stem: jload(DISCS).get(disc, {}).get(f.stem) for f in files}
+    titles = {k: v for k, v in titles.items() if v}
+    if FILM_NAMES != "lookup" or not titles:
+        return []
+    known = jload(SHOWS)
+    answer = known.get(disc)
+    if answer is None or answer.get("retry", time.time() + 1) <= time.time():
+        r = subprocess.run([str(Path(__file__).resolve().with_name("rip-name")), "tv", json.dumps(titles)],
+                           capture_output=True, text=True)
+        try:
+            answer = json.loads(r.stdout)
+        except ValueError:
+            answer = {"retry": r.stderr.strip().split("\n")[-1]}
+        if "retry" in answer:
+            log("episode lookup: %s" % answer["retry"])
+            answer["retry"] = time.time() + 900
+        elif answer:
+            log("%s is %s: %s" % (disc, answer["show"], answer["episodes"]))
+        known[disc] = answer
+        jsave(SHOWS, known)
+    if not answer.get("episodes"):
+        return []
+    show = answer["show"]
+    # A folder that is already there wins, with or without the year.
+    for d in sorted(TV.iterdir()) if TV.is_dir() else []:
+        if d.is_dir() and norm(d.name) in (norm(show), norm(YEAR.sub("", show))):
+            show = d.name
+    plan = []
+    for f in files:
+        if f.stem in answer["episodes"]:
+            season, first, last = answer["episodes"][f.stem]
+            number = "S%02dE%02d" % (season, first) + ("-E%02d" % last if last != first else "")
+            plan.append((season, first, f, TV / show / ("Season %02d" % season) / ("%s - %s.mp4" % (show, number))))
+    left = len(files) - len(plan)
+    if left:
+        log("%s: %d title(s) that TheDiscDb doesn't list as an episode stay in %s" % (disc, left, OUT / disc))
+    return [(f, dest) for _, _, f, dest in sorted(plan)]
+
+
 def classify(disc, files):
     """Return (plan, reason). plan = list of (encoded file, dest path) or None if held."""
     ov = jload(OVERRIDES).get(disc)
+    known = [] if ov else known_episodes(disc, files)
+    if known:
+        return known, None
     durs = {f: duration(f) for f in files}
     season = SEASON.search(disc)
     discno = DISCNO.search(disc)
@@ -388,6 +433,9 @@ def classify(disc, files):
                       % (discno.group(1), show, snum))
     showdir = next((d for d in sorted(TV.iterdir()) if d.is_dir() and norm(d.name) == norm(show)
                     and not re.search(r"(?i)season", d.name)), TV / show) if TV.is_dir() else TV / show
+    if not showdir.is_dir() and TV.is_dir():  # "Show (2005)", from a disc that the lookup knew
+        dated = [d for d in TV.iterdir() if d.is_dir() and YEAR.search(d.name) and norm(YEAR.sub("", d.name)) == norm(show)]
+        showdir = dated[0] if len(dated) == 1 else showdir
     if showdir.is_dir() and not (ov or {}).get("show"):
         show = showdir.name  # the folder already on SHARE spells it right (Gilligan's, not Gilligans)
     sdir = next((d for d in sorted(showdir.iterdir()) if d.is_dir()
@@ -882,8 +930,8 @@ def publish(disc, files):
             fh.write("%s\t%s\t%s\t%d\tkept\n" % (disc, src, dest, time.time()))
     if TV in plan[0][1].parents:
         counters = jload(COUNTERS)
-        m = re.search(r"S(\d\d)E(\d\d)\.mp4$", plan[-1][1].name)
-        show = re.sub(r" - S\d\dE\d\d\.mp4$", "", plan[-1][1].name)
+        m = re.search(r"S(\d\d)E(?:\d+-E)?(\d+)\.mp4$", plan[-1][1].name)
+        show = re.sub(r" - S\d\dE\d+(?:-E\d+)?\.mp4$", "", plan[-1][1].name)
         ck = "%s|%d" % (norm(show), int(m.group(1)))
         counters[ck] = max(counters.get(ck, 0), int(m.group(2)))  # discs can publish out of order
         dn = DISCNO.search(disc)

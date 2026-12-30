@@ -66,4 +66,34 @@ rip_name.by_name = down
 assert "retry" in rip_name.lookup("WHG0NNW1", 99.6)
 assert rip_name.file_name("The Santa Clause 3: The Escape Clause", 2006) == "The Santa Clause 3 - The Escape Clause (2006)"
 
+
+
+def row(minutes, season="", episode="", kind="Episode", size=None):
+    return {"size": size or minutes * 50000000, "duration": "0:%d:00" % minutes, "itemType": kind, "season": season, "episode": episode}
+
+
+def show(title, *rows, kind="Series"):
+    return {"title": title, "year": 2005, "type": kind, "releases": [{"discs": [{"titles": list(rows)}]}]}
+
+
+def ripped(*minutes):
+    return {str(i): [m * 50000000, m * 60] for i, m in enumerate(minutes)}
+
+
+office = show("The Office", row(21, "4", "3"), row(22, "4", "4"), row(43, "4", "1-2"), row(30, kind="Extra"), row(25, kind=""))
+got = rip_name.episodes(ripped(21, 22, 43, 30, 25, 26), [office])
+assert got == {"show": "The Office (2005)", "episodes": {"0": [4, 3, 3], "1": [4, 4, 4], "2": [4, 1, 2]}, "extras": ["3"], "repeats": []}, got
+got = rip_name.episodes(ripped(21, 22, 43), [show("X", row(21, "1", "1"), row(22, "1", "2"), row(43, "1", "1-2"))])
+assert got["repeats"] == ["2"] and len(got["episodes"]) == 2, got                                   # both parts, and joined
+got = rip_name.episodes(ripped(21, 43, 64), [show("X", row(21, "4", "19"), row(43, "4", "20-21"), row(64, "4", "19-21"))])
+assert got["repeats"] == ["2"] and len(got["episodes"]) == 2, got
+assert rip_name.episodes(ripped(5, 43), [show("X", row(5, "1", "1"), row(44, "1", "2"))]) == {}      # one small title: chance
+assert rip_name.episodes(ripped(21, 22), [office, show("Other", row(21, "1", "1"), row(22, "1", "2"))]) == {}  # two shows
+assert rip_name.episodes(ripped(21, 22), [show("Film", row(21), row(22), kind="Movie")]) == {}
+two = show("X", row(21, "1", "1"), row(22, "1", "2")), show("X", row(21, "1", "1"), row(22, "1", "3"))
+assert rip_name.episodes(ripped(21, 22), two)["episodes"] == {"0": [1, 1, 1]}                         # two lists disagree
+for season, episode, answer in (("Season 2", "7", [2, 7, 7]), ("1", "3 & 4", [1, 3, 4]), ("1", "1-E2", [1, 1, 2]),
+                                ("1", "4.5", None), ("", "4", None), ("1", "", None), ("1", "5-2", None)):
+    assert rip_name.episode_of(row(20, season, episode)) == answer, (season, episode)
+
 print("Name test passed")

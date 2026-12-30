@@ -345,7 +345,7 @@ class SettingsDialog(Adw.Dialog):
         self.folder = Adw.ActionRow(title="Folder", subtitle=text(values["library"]))
         self.folder.add_suffix(button("Choose…", self.choose))
         files.add(self.folder)
-        lookup = Adw.SwitchRow(title="Look up film names online", active=values["lookup"],
+        lookup = Adw.SwitchRow(title="Look up names online", active=values["lookup"],
                                subtitle="Asks TheDiscDb and Wikidata. When this is off, RipeLine asks you instead.")
         lookup.connect("notify::active", lambda r, _p: self.save("lookup", "on" if r.get_active() else "off"))
         files.add(lookup)

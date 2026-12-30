@@ -10,7 +10,7 @@ description: |
 
   - Picks the main film, or every episode on a TV disc.
   - Converts to H.265 on an Intel or NVIDIA graphics card, or on the processor.
-  - Looks up the film's title and year, and names files the way Plex and
+  - Looks up films and TV episodes, and names files the way Plex and
     Jellyfin expect.
   - Asks when it isn't sure, instead of filing a disc wrongly.
 

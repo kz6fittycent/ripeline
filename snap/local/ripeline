@@ -26,7 +26,7 @@ Settings
   ripeline set quality 20          lower is better and bigger
   ripeline set upscale on|off      enlarge everything to 4K
   ripeline set encoder auto|NAME
-  ripeline set lookup on|off       look up film names online (TheDiscDb, Wikidata)
+  ripeline set lookup on|off       look up names online (TheDiscDb, Wikidata)
 """
 import fcntl
 import json

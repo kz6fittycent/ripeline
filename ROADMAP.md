@@ -84,7 +84,9 @@ almost nothing to the download. Ripping runs in the background, so closing the w
       code like `WHG0NNW1`. Tested on 65 discs: it knew 14 and got all 14 right
 - [x] Otherwise look up the title and year in Wikidata, by the disc's name and the film's length. File it only when one
       film fits; if none does, ask, with the best guesses filled in
-- [ ] TV shows: TheDiscDb also knows which title is which episode
+- [x] TV shows: when TheDiscDb knows the disc, rip its episodes and file each one under its own season and number.
+      Checked against all 4,188 TV discs in it that have episodes: no wrong numbers
+- [ ] TV discs it doesn't know: read the season and disc number from the name (works now), and check episode lengths online
 - [ ] Use it to pick the right title on discs with many decoys
 - [ ] Help people add a disc that TheDiscDb doesn't have. It takes contributions on its website; ask its maintainers
       before building anything that sends them automatically
