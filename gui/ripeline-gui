@@ -465,6 +465,7 @@ class Window(Adw.ApplicationWindow):
         self.key = Adw.Banner(title="MakeMKV needs a key before it can read discs", button_label="Enter key")
         self.key.connect("button-clicked", lambda _b: app.settings())
         self.setup.connect("button-clicked", lambda _b: SetupDialog(self).present(self))
+        self.music = Adw.Banner(title="This is a music CD. RipeLine only copies films and TV shows.")
         watch = Adw.PreferencesGroup()
         self.watch = Adw.SwitchRow(title="Copy discs automatically",
                                    subtitle="Put in a disc and RipeLine does the rest, even with this window closed.")
@@ -477,6 +478,7 @@ class Window(Adw.ApplicationWindow):
         now.append(self.error)
         now.append(self.setup)
         now.append(self.key)
+        now.append(self.music)
         now.append(page(watch, self.idle, self.work, self.waiting))
 
         # Needs you
@@ -601,6 +603,7 @@ class Window(Adw.ApplicationWindow):
 
         self.idle.set_visible(not jobs and not s["waiting"])
         self.key.set_revealed(s["key_needed"])
+        self.music.set_revealed(s["music_cd"] and not self.idle.get_visible())  # otherwise the big message says it
         p = s["problem"]
         if s["scanning"] and s["running"]:
             self.idle.set_title("Reading the disc")
@@ -608,6 +611,9 @@ class Window(Adw.ApplicationWindow):
         elif s["key_needed"]:
             self.idle.set_title("Waiting for a MakeMKV key")
             self.idle.set_description("Leave the disc in. RipeLine tries it again once you enter the key.")
+        elif s["music_cd"]:
+            self.idle.set_title("This is a music CD")
+            self.idle.set_description("RipeLine only copies films and TV shows. You can take the CD out.")
         elif on and p and time.time() - p["time"] < 3600:
             self.idle.set_title("%s wasn't copied" % (nice_name(p["disc"]) or p["disc"]))
             self.idle.set_description(text(plain_reason(p["why"]) + ".\nYou can put in another disc."))

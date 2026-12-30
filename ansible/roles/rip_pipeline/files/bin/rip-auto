@@ -63,6 +63,7 @@ FORCE = STATE / "auto-rip.again"  # rip the next disc even if its label was ripp
 LOGS = STATE / "logs"
 KEY_NEEDED = STATE / "makemkv-key.needed"  # MakeMKV refuses to work without a key; removed when one is entered
 PROBLEM = STATE / "problem.json"  # why the last disc was not copied
+AUDIO_CD = STATE / "audio-cd.ignored"  # there is a music CD in the drive, and nothing here to copy it with
 BUSY = STATE / "auto-rip.busy"  # a disc is being scanned/ripped; rip-encode keeps llama-swap paused
 LLAMA_SWAP_URL = os.environ.get("LLAMA_SWAP_URL", "").rstrip("/")
 LLAMA_MARK = STATE / "llama-swap.paused-by-rip-encode"  # shared with rip-encode, which resumes it
@@ -537,8 +538,11 @@ def watch():
     last = None  # identity of a disc we already handled, until it is removed
     waiting = False  # the disc stays in until there is a MakeMKV key
     KEY_NEEDED.unlink(missing_ok=True)
+    AUDIO_CD.unlink(missing_ok=True)
     while True:
         m = media()
+        if m != last:
+            AUDIO_CD.unlink(missing_ok=True)
         if waiting and not KEY_NEEDED.exists():
             last, waiting = None, False  # a key was entered: try the same disc again
         if m is None:
@@ -554,6 +558,7 @@ def watch():
                         eject()
                     else:
                         log("audio CD inserted; ignored (cripper not installed)")
+                        AUDIO_CD.touch()
                     continue
                 seen = already_ripped(m[1])
                 if seen and not FORCE.exists():
@@ -592,7 +597,7 @@ if __name__ == "__main__":
             sys.exit("no disc in %s" % DEV)
         if m[0] == "cd":
             if not CRIPPER:
-                sys.exit("audio CD, but cripper is not installed")
+                sys.exit("This is a music CD. Only films and TV shows are copied.")
             with handling_disc():
                 rip_cd()
             eject()
@@ -603,7 +608,7 @@ if __name__ == "__main__":
     elif a == ["plan"]:
         m = media()
         if not m or m[0] == "cd":
-            sys.exit("no video disc in %s%s" % (DEV, " (audio CD: cripper rips it)" if m else ""))
+            sys.exit("no video disc in %s%s" % (DEV, " (it is a music CD)" if m else ""))
         (disc, titles), _ = disc_info()
         name = disc.get(32) or m[1] or disc.get(2)
         for t in titles:

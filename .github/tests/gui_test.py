@@ -108,6 +108,13 @@ def story():
         w.set_missing([])
         yield 600
         picture("now-ready")
+        assert not w.music.get_revealed()
+        put(state / "audio-cd.ignored")  # a music CD, while a film is being converted
+        yield lambda: w.music.get_revealed()
+        yield 600
+        picture("music-cd-busy")
+        (state / "audio-cd.ignored").unlink()
+        yield lambda: not w.music.get_revealed()
     yield lambda: not w.watch.get_active()
 
     w.stack.set_visible_child_name("needs")
@@ -219,6 +226,18 @@ def story():
     yield 600
     picture("idle")
     assert w.idle.get_visible() and not w.work.get_visible() and w.calm.get_visible() and w.empty.get_visible()
+
+    with open(state / "ripeline.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        lock.write(str(os.getpid()))
+        lock.flush()
+        put(state / "audio-cd.ignored")
+        yield lambda: w.idle.get_title() == "This is a music CD"
+        assert not w.music.get_revealed()  # not twice
+        yield 600
+        picture("music-cd")
+        (state / "audio-cd.ignored").unlink()
+        yield lambda: w.idle.get_title() == "Put in a disc"
 
     put(state / "makemkv-key.needed")
     yield lambda: w.key.get_revealed()

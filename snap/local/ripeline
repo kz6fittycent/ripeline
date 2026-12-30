@@ -357,6 +357,7 @@ def overview():
     finished = [{"disc": r[0], "path": r[2], "time": int(r[3])} for r in rows("published.tsv") if len(r) >= 5]
     return {"running": bool(running()), "paused": (STATE / "auto-rip.paused").exists(),
             "scanning": (STATE / "auto-rip.busy").exists() and not copying,
+            "music_cd": bool(running()) and (STATE / "audio-cd.ignored").exists(),
             "key_needed": (STATE / "makemkv-key.needed").exists(), "problem": problem,
             "copying": copying, "waiting": waiting, "converting": converting,
             "held": [{"disc": d, "why": w, "guesses": names.get(d, {}).get("guesses", []),
@@ -375,6 +376,8 @@ def status(as_json=False):
         print("New discs are left alone until: ripeline resume")
     if o["key_needed"]:
         print("MakeMKV needs a key before it can read discs. Enter it with: ripeline key KEY")
+    if o["music_cd"]:
+        print("There is a music CD in the drive. RipeLine only copies films and TV shows.")
     if o["problem"]:
         print("%s was not copied: %s" % (o["problem"]["disc"], o["problem"]["why"]))
     for c in o["copying"]:

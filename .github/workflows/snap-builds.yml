@@ -32,6 +32,7 @@ jobs:
       - run: python3 .github/tests/name_test.py
       - run: python3 .github/tests/mcp_test.py
       - run: python3 .github/tests/language_test.py
+      - run: python3 .github/tests/drive_test.py
       - run: timeout 120 xvfb-run -a dbus-run-session /usr/bin/python3 .github/tests/gui_test.py pictures
       - uses: actions/upload-artifact@v7
         if: always()
