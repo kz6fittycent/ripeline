@@ -20,6 +20,9 @@ for tool in "HandBrakeCLI --version" "ffprobe -version" "curl --version" "eject 
   if grep -qiE 'command not found|: not found|cannot open shared' <<< "$out"; then echo "$out"; fail "$tool does not start"; fi
 done
 
+# GNOME finds the icon of a snap's window only through a menu entry named after the app
+[ -f /snap/ripeline/current/meta/gui/gui.desktop ] || fail "the menu entry must be called gui.desktop"
+
 # The window must stay open; 124 means it was still running when time was up.
 if command -v xvfb-run > /dev/null; then
   code=0

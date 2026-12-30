@@ -10,7 +10,7 @@
     <p>RipeLine turns your DVDs and Blu-rays into video files you can watch on any screen in the house. Put in a disc and walk away: it finds the movie or the episodes, copies them, converts them, names them and ejects the disc.</p>
     <p>When it isn't sure what a disc is, it asks instead of guessing.</p>
   </description>
-  <launchable type="desktop-id">ripeline_ripeline.desktop</launchable>
+  <launchable type="desktop-id">ripeline_gui.desktop</launchable>
   <url type="homepage">https://github.com/kz6fittycent/ripeline</url>
   <url type="bugtracker">https://github.com/kz6fittycent/ripeline/issues</url>
   <url type="help">https://github.com/kz6fittycent/ripeline/wiki</url>

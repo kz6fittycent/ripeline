@@ -155,6 +155,33 @@ def story():
     yield lambda: isinstance(dialog(), gui.SettingsDialog)
     yield 600
     picture("settings")
+    assert dialog().encoder.get_subtitle() == "Automatic: NVIDIA graphics card, 10-bit color", dialog().encoder.get_subtitle()
+    assert dialog().encoder.get_selected_item().get_string() == "Automatic: NVIDIA graphics card, 10-bit color"
+    row = dialog().encoder
+    row.activate()
+    yield 800
+    picture("converters")
+    shown = []
+
+    def labels(widget):
+        if isinstance(widget, Gtk.Label) and widget.get_mapped():
+            shown.append((widget.get_label(), widget.get_layout().is_ellipsized()))
+        child = widget.get_first_child()
+        while child:
+            labels(child)
+            child = child.get_next_sibling()
+    labels(row)
+    assert ("NVIDIA graphics card, 10-bit color", False) in shown, shown
+    assert not any(cut for _, cut in shown), shown
+    row.activate()
+    yield 400
+    small = dialog().get_content_width()
+    w.set_default_size(1240, 960)
+    yield lambda: dialog().get_content_width() > small
+    yield 600
+    picture("settings-big")
+    w.set_default_size(760, 640)
+    yield lambda: dialog().get_content_width() == small
     dialog().quality.set_value(24)
     yield lambda: "set quality 24" in calls()
     dialog().force_close()

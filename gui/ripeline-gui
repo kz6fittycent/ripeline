@@ -79,7 +79,9 @@ def run(args, done):
         p = Gio.Subprocess.new([COMMAND, *args],
                                Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE)
     except GLib.Error as e:
-        GLib.idle_add(lambda: done(False, "", e.message) and False)
+        # An update can remove the version that this window came from.
+        why = e.message if os.path.exists(COMMAND) else "RipeLine was updated. Close this window and open it again."
+        GLib.idle_add(lambda: done(False, "", why) and False)
         return
 
     def finished(proc, result):
@@ -165,7 +167,19 @@ def page(*children, fit=False):
     for c in children:
         box.append(c)
     return Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True, propagate_natural_height=fit,
-                              child=Adw.Clamp(maximum_size=640, child=box))
+                              child=Adw.Clamp(maximum_size=900, tightening_threshold=800, child=box))
+
+
+def grow(dialog, window, width, height):
+    """Make a dialog bigger when the window is, also while it is open."""
+    def fit(_surface, w, h):
+        dialog.set_content_width(max(width, min(1000, w * 6 // 10)))
+        dialog.set_content_height(max(height, min(780, h * 8 // 10)))
+    surface = window.get_surface()
+    if surface:
+        fit(surface, window.get_width(), window.get_height())
+        handler = surface.connect("layout", fit)
+        dialog.connect("closed", lambda _d: surface.disconnect(handler))
 
 
 # ---------------------------------------------------------------- dialogs
@@ -242,6 +256,7 @@ class SetupDialog(Adw.Dialog):
         view = Adw.ToolbarView(content=page(self.group))
         view.add_top_bar(bar)
         self.set_child(view)
+        grow(self, window, 560, 520)
         self.refresh()
 
     def refresh(self):
@@ -280,19 +295,39 @@ class SetupDialog(Adw.Dialog):
         self.window.toast("Copied. Paste it into the Terminal app.")
 
 
-class SettingsDialog(Adw.PreferencesDialog):
+def whole_names(combo):
+    """The list of a ComboRow, without cutting off long names."""
+    def mark(item):
+        item.get_child().get_last_child().set_opacity(item.get_item() == combo.get_selected_item())
+
+    def setup(_f, item):
+        box = Gtk.Box(spacing=12)
+        box.append(Gtk.Label(xalign=0, hexpand=True))
+        box.append(Gtk.Image(icon_name="object-select-symbolic"))
+        item.set_child(box)
+
+    def bind(_f, item):
+        item.get_child().get_first_child().set_label(item.get_item().get_string())
+        mark(item)
+        item.handler = combo.connect("notify::selected-item", lambda *_: mark(item))
+
+    factory = Gtk.SignalListItemFactory()
+    factory.connect("setup", setup)
+    factory.connect("bind", bind)
+    factory.connect("unbind", lambda _f, item: combo.disconnect(item.handler))
+    combo.set_list_factory(factory)
+
+
+class SettingsDialog(Adw.Dialog):
     def __init__(self, window, values):
         super().__init__(title="Settings")
         self.window, self.values = window, values
         self.pending = 0
-        p = Adw.PreferencesPage()
-        self.add(p)
 
         files = Adw.PreferencesGroup(title="Library")
         self.folder = Adw.ActionRow(title="Folder", subtitle=text(values["library"]))
         self.folder.add_suffix(button("Choose…", self.choose))
         files.add(self.folder)
-        p.add(files)
 
         video = Adw.PreferencesGroup(title="Video", description="These count from the next disc on.")
         self.quality = Adw.SpinRow.new_with_range(10, 35, 1)
@@ -307,10 +342,13 @@ class SettingsDialog(Adw.PreferencesDialog):
         video.add(upscale)
         names = ["auto", *values["encoders"]]
         encoder = Adw.ComboRow(title="Converter", model=Gtk.StringList.new([self.encoder_words(n) for n in names]))
+        encoder.set_use_subtitle(True)  # there is room for the whole name
         encoder.set_selected(names.index(values["encoder"]) if values["encoder"] in names else 0)
+        encoder.set_subtitle(encoder.get_selected_item().get_string())  # by itself it only shows a changed name
         encoder.connect("notify::selected", lambda r, _p: self.save("encoder", names[r.get_selected()]))
+        whole_names(encoder)
         video.add(encoder)
-        p.add(video)
+        self.encoder = encoder
 
         mkv = Adw.PreferencesGroup(title="MakeMKV", description="MakeMKV stops reading discs when its trial or its version runs out. "
                                                                 "A key gets it going again: buy one, or use the free one from its forum.")
@@ -318,17 +356,22 @@ class SettingsDialog(Adw.PreferencesDialog):
         self.key = Adw.PasswordEntryRow(title="Key", show_apply_button=True)
         self.key.connect("apply", self.save_key)
         mkv.add(self.key)
-        p.add(mkv)
 
-    @staticmethod
-    def encoder_words(name):
-        if name == "auto":
-            return "Automatic"
+        view = Adw.ToolbarView(content=page(files, video, mkv))
+        view.add_top_bar(Adw.HeaderBar())
+        self.toasts = Adw.ToastOverlay(child=view)
+        self.set_child(self.toasts)
+        grow(self, window, 640, 580)
+
+    def encoder_words(self, name):
+        if name == "auto":  # the first one is what RipeLine picks by itself
+            best = self.values["encoders"][:1]
+            return "Automatic" + (": " + self.encoder_words(best[0]) if best else "")
         maker = {"nvenc": "NVIDIA graphics card", "qsv": "Intel graphics", "x265": "Processor (slow)"}
-        return maker.get(name.split("_")[0], name) + (", 10-bit" if name.endswith("10bit") else "")
+        return maker.get(name.split("_")[0], name) + (", 10-bit color" if name.endswith("10bit") else ", 8-bit color")
 
     def result(self, ok, _out, err):
-        self.add_toast(Adw.Toast(title="Saved" if ok else text(err.strip().split("\n")[0] or "That didn't work."),
+        self.toasts.add_toast(Adw.Toast(title="Saved" if ok else text(err.strip().split("\n")[0] or "That didn't work."),
                                  timeout=2 if ok else 6))
 
     def save(self, key, value, then=None):
@@ -581,9 +624,25 @@ class App(Adw.Application):
             self.add_action(a)
             self.set_accels_for_action("app." + name, keys)
 
+    def follow_desktop(self, display):
+        """The desktop's own theme can name icons and colors that a snap doesn't have. Then half the icons
+        are missing, and switches and progress bars have no color."""
+        icons = Gtk.IconTheme.get_for_display(display)
+        icons.add_search_path(os.environ.get("RIPELINE_ICONS") or (SNAP or "") + "/share/icons")
+        if not icons.has_icon("media-optical-symbolic"):
+            Gtk.Settings.get_for_display(display).props.gtk_icon_theme_name = "Adwaita"
+        style = Adw.StyleManager.get_for_display(display)
+        if hasattr(style, "get_accent_color"):  # libadwaita 1.6
+            css = Gtk.CssProvider()
+            Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1)
+
+            def accent(*_):
+                css.load_from_string(":root { --accent-bg-color: var(--accent-%s); }" % style.get_accent_color().value_nick)
+            style.connect("notify::accent-color", accent)
+            accent()
+
     def do_activate(self):
-        icons = os.environ.get("RIPELINE_ICONS") or (SNAP or "") + "/share/icons"
-        Gtk.IconTheme.get_for_display(Gdk.Display.get_default()).add_search_path(icons)
+        self.follow_desktop(Gdk.Display.get_default())
         Gtk.Window.set_default_icon_name(APP_ID)
         self.window = self.props.active_window or Window(self)
         self.window.present()
