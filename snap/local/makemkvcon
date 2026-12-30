@@ -1,9 +1,18 @@
 #!/bin/sh
 # Runs makemkvcon from the MakeMKV snap, shared through the makemkv-cli plug.
 M=$SNAP/makemkv
+T=x86_64-linux-gnu
 if [ ! -x "$M/usr/bin/makemkvcon" ]; then
   echo "MakeMKV is not connected. Run: ripeline doctor" >&2
   exit 1
 fi
-export LD_LIBRARY_PATH="$M/usr/lib:$M/usr/lib/x86_64-linux-gnu:$M/lib/x86_64-linux-gnu"
+# MakeMKV downloads a data file it can't work without, using libcurl. Its own libcurl needs
+# libraries that only its base (core22) has, so RipeLine's and this base's come first.
+export LD_LIBRARY_PATH="$SNAP/usr/lib/$T:/usr/lib/$T:$M/usr/lib:$M/usr/lib/$T:$M/lib/$T"
+# Without that file it even refuses a valid key. If the last download failed, let it try again now
+# instead of waiting for its next check.
+D=$HOME/.MakeMKV
+if [ -f "$D/_private_data.tar" ] && [ "$(stat -c %s "$D/_private_data.tar")" -lt 100000 ]; then
+  rm -f "$D/update.conf"
+fi
 exec "$M/usr/bin/makemkvcon" "$@"
