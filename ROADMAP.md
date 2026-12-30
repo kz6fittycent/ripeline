@@ -137,6 +137,7 @@ Lets an assistant the user already has help with odd discs. RipeLine works fully
 - [x] **Naming a disc the lookup couldn't.** The assistant gets the disc's lengths, languages and a few still pictures, and
       suggests an answer. A film is filed only when Wikidata has it with this length; everything else waits in the window
 - [x] Read-only tools: status, look at a waiting disc, still pictures, look up a film
+- [x] Choose the language of the sound, when the user asks for it
 - [ ] More of them: scan the disc in the drive, compare its titles, explain a failed copy
 - [ ] Tools that change more (copy again, join two discs, replace), each waiting in the window for the user's yes
 - [ ] Later, maybe: a built-in helper using a local model. The pipeline unloads local models while it rips and

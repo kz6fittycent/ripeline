@@ -43,7 +43,7 @@ held = json.dumps({"DVD_VIDEO": "the disc has no real name"})
 (state / "held.json").write_text(held)
 
 env = dict(os.environ, SNAP=str(snap), SNAP_REAL_HOME=str(home), SNAP_USER_COMMON=str(common), SNAP_USER_DATA=str(tmp / "data"),
-           PATH="%s:%s" % (snap / "bin", os.environ["PATH"]))
+           LC_ALL="en_US.UTF-8", PATH="%s:%s" % (snap / "bin", os.environ["PATH"]))
 server = subprocess.Popen([snap / "bin/ripeline", "mcp"], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 count = 0
 
@@ -73,8 +73,9 @@ def use(name, /, **arguments):
 found = ask("server/discover")["result"]
 assert found["resultType"] == "complete" and "2026-07-28" in found["supportedVersions"] and found["ttlMs"] and found["cacheScope"]
 tools = ask("tools/list")["result"]["tools"]
-assert [t["name"] for t in tools] == ["ripeline_status", "inspect_disc", "view_frames", "find_film", "name_film", "name_show"]
-assert [t["name"] for t in tools if not t["annotations"]["readOnlyHint"]] == ["name_film", "name_show"]
+assert [t["name"] for t in tools] == ["ripeline_status", "inspect_disc", "view_frames", "find_film", "name_film", "name_show",
+                                      "set_sound_language"]
+assert [t["name"] for t in tools if not t["annotations"]["readOnlyHint"]] == ["name_film", "name_show", "set_sound_language"]
 assert ask("tools/list", version="1900-01-01")["error"]["code"] == -32022
 assert ask("prompts/list")["error"]["code"] == -32601
 # The old way: a handshake first. An old server answers the new question with an error, so must this one.
@@ -83,7 +84,7 @@ assert ask("initialize", {"protocolVersion": "2025-06-18"}, version=None)["resul
 assert ask("initialize", {"protocolVersion": "1999-01-01"}, version=None)["result"]["protocolVersion"] == "2025-11-25"
 send('{"jsonrpc": "2.0", "method": "notifications/initialized"}')  # gets no answer
 old = ask("tools/list", version=None)["result"]
-assert len(old["tools"]) == 6 and "resultType" not in old and ask("ping", version=None)["result"] == {}
+assert len(old["tools"]) == 7 and "resultType" not in old and ask("ping", version=None)["result"] == {}
 send("nonsense")
 assert json.loads(server.stdout.readline())["error"]["code"] == -32700
 
@@ -96,6 +97,17 @@ frames = use("view_frames", disc="DVD_VIDEO", minutes=[1, -2])["content"]
 assert [c["type"] for c in frames] == ["text", "image"] * 2 and frames[1]["data"] == "cGljdHVyZQ=="
 assert ["-ss 60.00" in l or "-ss 6100.00" in l for l in (tmp / "ffmpeg").read_text().splitlines()] == [True, True]
 assert use("find_film", disc="DVD_VIDEO", name="monk")["structuredContent"]["films"]
+
+# The language of the sound: the one setting an assistant can change
+assert use("ripeline_status")["structuredContent"]["sound"] == {"language": "English", "automatic": True}
+assert use("set_sound_language", language="French")["structuredContent"] == {"language": "French", "automatic": False}
+assert use("ripeline_status")["structuredContent"]["sound"]["language"] == "French"
+got = use("set_sound_language", language="Klingon")
+assert got["isError"] and "It knows: English" in got["content"][0]["text"], got
+assert use("set_sound_language", language="--json")["isError"] and use("set_sound_language", language="")["isError"]
+assert use("set_sound_language", language="auto")["structuredContent"]["automatic"]
+saved = json.loads((common / ".config/ripeline.json").read_text())
+assert (saved["language"], saved["quality"], saved["encoder"]) == ("auto", 20, "auto"), saved
 
 # Only discs that wait, and only sensible questions
 for name, arguments in (("inspect_disc", {"disc": "SECRET"}), ("view_frames", {"disc": "../Encoded/SECRET", "minutes": [1]}),
