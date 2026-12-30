@@ -15,7 +15,7 @@ grep -qE 'Converting with (x265|qsv|nvenc)' <<< "$report" || fail "no encoder"
 for tool in "HandBrakeCLI --version" "ffprobe -version" "curl --version" "eject --version" "column --version" \
             "fuser --version" "inotifywait --help" "gio version" "rsync --version"; do
   out="$(snap run --shell ripeline -c "
-    export PATH=\$SNAP/usr/bin:\$SNAP/bin:\$PATH LD_LIBRARY_PATH=\$SNAP/usr/lib/x86_64-linux-gnu
+    export PATH=\$SNAP/usr/bin:\$SNAP/bin:\$PATH LD_LIBRARY_PATH=\$SNAP/lib/engine:\$SNAP/usr/lib/x86_64-linux-gnu
     $tool" 2>&1 || true)"
   if grep -qiE 'command not found|: not found|cannot open shared' <<< "$out"; then echo "$out"; fail "$tool does not start"; fi
 done

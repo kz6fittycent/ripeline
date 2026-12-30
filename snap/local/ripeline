@@ -68,9 +68,9 @@ def environment():
     env.update(
         HOME=str(HOME),
         PATH=":".join(str(SNAP / p) for p in ("bin", "usr/sbin", "usr/bin", "sbin")) + ":" + env.get("PATH", ""),
-        LD_LIBRARY_PATH=":".join([str(SNAP / "usr/lib" / triplet), str(SNAP / "usr/lib"),
+        LD_LIBRARY_PATH=":".join([str(SNAP / "lib/engine"), str(SNAP / "usr/lib" / triplet), str(SNAP / "usr/lib"),
                                   "/var/lib/snapd/lib/gl", env.get("LD_LIBRARY_PATH", "")]).strip(":"),
-        LIBVA_DRIVERS_PATH=str(SNAP / "usr/lib" / triplet / "dri"),
+        LIBVA_DRIVERS_PATH=str(SNAP / "lib/engine/dri"),
         MAKEMKVCON=str(BIN / "makemkvcon"),
         PRESET_FILE=str(PRESET),
         PYTHONDONTWRITEBYTECODE="1",
