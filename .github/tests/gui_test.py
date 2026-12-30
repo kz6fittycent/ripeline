@@ -82,8 +82,9 @@ def dialog():
 
 
 def story():
-    """Each yield waits that many milliseconds for the window."""
-    yield 3000
+    """Yield a number to wait that many milliseconds, or a check to wait until it is true."""
+    yield lambda: app.window.progress and app.window.setup.get_revealed()
+    yield 600  # animations
     w = app.window
     picture("now")
     assert {(k[0], k[1]) for k in w.progress} == {("copy", "BIG_BUCK_BUNNY"), ("convert", "TEARS_OF_STEEL")}, w.progress
@@ -109,8 +110,7 @@ def story():
     d.year.set_text("2006")
     assert d.save.get_sensitive()
     d.apply()
-    yield 600
-    assert "file ELEPHANTS_DREAM movie Elephants Dream (2006)" in calls(), calls()
+    yield lambda: "file ELEPHANTS_DREAM movie Elephants Dream (2006)" in calls()
 
     d = gui.NameDialog(w, "PLANET_S2", "")
     d.present(w)
@@ -120,8 +120,7 @@ def story():
     d.first.set_value(5)
     yield 600
     d.apply()
-    yield 600
-    assert "file PLANET_S2 tv Planet 2 5" in calls(), calls()
+    yield lambda: "file PLANET_S2 tv Planet 2 5" in calls()
 
     w.stack.set_visible_child_name("finished")
     yield 600
@@ -129,23 +128,24 @@ def story():
     assert titles(w.finished) == ["Caminandes &amp; Co (2013)", "Spring (2019)"], titles(w.finished)
 
     app.setup()
-    yield 1500
+    yield lambda: dialog() and len(dialog().rows) > 4
+    yield 600
     picture("setup")
     assert len(dialog().commands) >= 4 and dialog().copy_all.get_visible()
     dialog().force_close()
     yield 500
 
     app.settings()
-    yield 1500
+    yield lambda: isinstance(dialog(), gui.SettingsDialog)
+    yield 600
     picture("settings")
     dialog().quality.set_value(24)
-    yield 1200
-    assert "set quality 24" in calls(), calls()
+    yield lambda: "set quality 24" in calls()
     dialog().force_close()
     yield 500
 
     w.watch.set_active(True)
-    yield 800
+    yield lambda: "resume" in calls()
     assert calls().index("start") < calls().index("resume")
 
     for name in ("held.json", "failed.tsv", "published.tsv"):
@@ -153,7 +153,8 @@ def story():
     shutil.rmtree(base / "Rips")
     shutil.rmtree(base / "Encoded")
     w.stack.set_visible_child_name("now")
-    yield 2800
+    yield lambda: w.idle.get_visible() and w.empty.get_visible()
+    yield 600
     picture("idle")
     assert w.idle.get_visible() and not w.work.get_visible() and w.calm.get_visible() and w.empty.get_visible()
 
@@ -162,10 +163,30 @@ def story():
     picture("narrow")
 
 
+def fail(it, why):
+    print("FAIL:", why, *calls()[-5:], sep="\n  ")
+    it.close()
+    app.quit()
+
+
 def step(it):
     global result
     try:
-        GLib.timeout_add(next(it), lambda: step(it) and False)
+        wait = next(it)
+        if callable(wait):
+            limit = time.time() + 20
+
+            def poll():
+                if wait():
+                    step(it)
+                elif time.time() > limit:
+                    fail(it, "gave up waiting, line %d" % wait.__code__.co_firstlineno)
+                else:
+                    return True
+                return False
+            GLib.timeout_add(100, poll)
+        else:
+            GLib.timeout_add(wait, lambda: step(it) and False)
         return
     except StopIteration:
         result = 0
