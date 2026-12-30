@@ -67,6 +67,8 @@ apps:
       - home
       - makemkv-cli
       - network
+      # CUDA listens on a private local socket; without this, NVIDIA cards can't encode.
+      - network-bind
       - opengl
       - optical-drive
       - optical-write

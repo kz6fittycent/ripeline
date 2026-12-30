@@ -43,10 +43,13 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      # The store must grant write access to the drive by hand (once, on request).
+      # store-plugs.json assumes that grant, so any other finding still fails here.
       - name: Store review
         uses: diddlesnaps/snapcraft-review-action@v1
         with:
           snap: ${{ steps.build.outputs.snap }}
+          plugs: .github/tests/store-plugs.json
           isClassic: "false"
 
       - name: Install it and check that it starts
