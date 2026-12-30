@@ -39,7 +39,7 @@ deleted after REPLACED_DAYS (14). Otherwise the disc is held.
   rip-publish file DISC tv "Show" SEASON [FIRST_EPISODE]
   rip-publish replace DISC        replace SHARE's copy even if it is not worse
   rip-publish held                list held discs
-  rip-publish cleanup             trash local encodes KEEP_DAYS after copying
+  rip-publish cleanup             delete local encodes that are on SHARE, byte for byte
 """
 import json, os, re, shlex, shutil, subprocess, sys, time, urllib.parse, urllib.request
 from pathlib import Path
@@ -81,10 +81,9 @@ TV_AUDIO = set(os.environ.get("TV_AUDIO", "aac ac3 eac3 mp3 opus flac pcm_s16le 
 SHARE_HOST = os.environ.get("SHARE_HOST", "")
 SHARE_REMOTE = os.environ.get("SHARE_REMOTE", "")
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=10"]
-KEEP_DAYS = int(os.environ.get("KEEP_DAYS", "3"))
 STATE = HOME / ".local/state/rip-encode"
 DONE, FAILED = STATE / "done.tsv", STATE / "failed.tsv"
-PUBLISHED = STATE / "published.tsv"       # disc  encoded  dest  epoch  kept|trashed
+PUBLISHED = STATE / "published.tsv"       # disc  encoded  dest  epoch  kept|deleted
 HELD = STATE / "held.json"                # disc -> reason
 OVERRIDES = STATE / "overrides.json"      # disc -> {"kind":..., ...}
 COUNTERS = STATE / "tv-episodes.json"     # "show|season" -> last episode number
@@ -882,6 +881,7 @@ def cmd_run():
         except Exception as e:
             log("publish %s failed: %s" % (disc, e))
             notify("❌ Copy to SHARE failed: %s\n%s\nWill retry on the next pass." % (disc, e))
+    delete_copied()
 
 
 def cmd_file(args):
@@ -918,26 +918,56 @@ def purge_replaced():
             log("deleted %s" % d)
 
 
+def identical(a, b):
+    """Every byte the same. Size alone can't show a copy that was damaged on the way."""
+    if a.stat().st_size != b.stat().st_size:
+        return False
+    with a.open("rb") as x, b.open("rb") as y:
+        while True:
+            p, q = x.read(8 << 20), y.read(8 << 20)
+            if p != q:
+                return False
+            if not p:
+                return True
+
+
+def mark_published(src, state):
+    """Read the list again right before writing: comparing takes minutes and a copy may have finished meanwhile."""
+    out = []
+    for r in rows(PUBLISHED):
+        if len(r) == 5 and r[1] == src:
+            r[4] = state
+        out.append("\t".join(r))
+    tmp = PUBLISHED.with_suffix(".tmp"); tmp.write_text("\n".join(out) + "\n"); tmp.replace(PUBLISHED)
+
+
+def delete_copied():
+    """Delete local encodes that are on SHARE, byte for byte. Anything else stays."""
+    for r in rows(PUBLISHED):
+        if len(r) != 5 or r[4] != "kept":
+            continue
+        s, d = Path(r[1]), Path(r[2])
+        try:
+            if not s.exists():
+                mark_published(r[1], "deleted")
+            elif d.exists() and s.stat().st_size == d.stat().st_size:  # a joined or replaced film differs: keep it
+                if identical(s, d):
+                    s.unlink()
+                    mark_published(r[1], "deleted")
+                    log("deleted %s: identical to %s" % (s, d))
+                    if s.parent != OUT and not any(s.parent.iterdir()):
+                        s.parent.rmdir()
+                else:
+                    log("KEPT %s: %s is not identical" % (s, d))
+                    notify("⚠️ %s on SHARE doesn't match the local copy, so the local copy was kept:\n%s" % (d.name, s))
+        except OSError as e:
+            log("could not check %s: %s" % (s, e))
+
+
 def cmd_cleanup():
     if ensure_share():
         purge_replaced()
-    now, out = time.time(), []
-    for r in rows(PUBLISHED):
-        disc, src, dest, when, st = r
-        if st == "kept" and now - int(when) >= KEEP_DAYS * 86400 and ensure_share():
-            s, d = Path(src), Path(dest)
-            if s.exists() and d.exists() and d.stat().st_size == s.stat().st_size:
-                if subprocess.run(["gio", "trash", "--", src]).returncode == 0:
-                    st = "trashed"; log("trashed %s" % src)
-                    try:
-                        s.parent.rmdir() if s.parent != OUT else None
-                    except OSError:
-                        pass
-            elif not s.exists():
-                st = "trashed"
-        out.append("\t".join([disc, src, dest, when, st]))
-    if out:
-        tmp = PUBLISHED.with_suffix(".tmp"); tmp.write_text("\n".join(out) + "\n"); tmp.replace(PUBLISHED)
+        delete_copied()
 
 
 if __name__ == "__main__":

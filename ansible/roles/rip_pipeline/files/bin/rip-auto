@@ -31,7 +31,7 @@ resumes it once nothing is left to rip or encode.
 Auto-ripping also stands aside while the MakeMKV app is open. A rip cut off by a
 shutdown or power cut is trashed at the next start and ripped again.
 """
-import contextlib, csv, json, os, re, shutil, signal, subprocess, sys, time, urllib.parse, urllib.request
+import contextlib, csv, ctypes, fcntl, json, os, re, shutil, signal, subprocess, sys, time, urllib.parse, urllib.request
 from pathlib import Path
 
 
@@ -60,6 +60,8 @@ STATE = HOME / ".local/state/rip-encode"
 PAUSED = STATE / "auto-rip.paused"
 FORCE = STATE / "auto-rip.again"  # rip the next disc even if its label was ripped before
 LOGS = STATE / "logs"
+KEY_NEEDED = STATE / "makemkv-key.needed"  # MakeMKV refuses to work without a key; removed when one is entered
+PROBLEM = STATE / "problem.json"  # why the last disc was not copied
 BUSY = STATE / "auto-rip.busy"  # a disc is being scanned/ripped; rip-encode keeps llama-swap paused
 LLAMA_SWAP_URL = os.environ.get("LLAMA_SWAP_URL", "").rstrip("/")
 LLAMA_MARK = STATE / "llama-swap.paused-by-rip-encode"  # shared with rip-encode, which resumes it
@@ -198,6 +200,14 @@ def choose(label, titles):
     return "movie", [best], note
 
 
+class NeedsKey(Exception):
+    pass
+
+
+def problem(disc, why):
+    PROBLEM.write_text(json.dumps({"disc": disc, "why": why, "time": int(time.time())}))
+
+
 def disc_info():
     r = subprocess.run([MAKEMKVCON, "-r", "--cache=1", "--minlength=%d" % MINLEN, "info", "dev:" + DEV],
                        capture_output=True, text=True, timeout=1800)
@@ -288,13 +298,19 @@ def rip(label):
     LOGS.mkdir(parents=True, exist_ok=True)
     log("disc %r detected, scanning" % label)
     notify("🔍 Disc %s detected. Scanning it (Blu-rays can take several minutes)..." % (label or "(no label)"))
+    PROBLEM.unlink(missing_ok=True)
     (disc, titles), raw = disc_info()
+    # 5021: this version is too old to run without a key. 5055: the trial is over.
+    if not titles and re.search(r"^MSG:(5021|5055),", raw, re.M):
+        raise NeedsKey("MakeMKV needs a key")
+    KEY_NEEDED.unlink(missing_ok=True)
     name = folder_name(label, disc)
     logf = LOGS / ("%s-rip-%s.log" % (time.strftime("%Y%m%d-%H%M%S"), name))
     logf.write_text(raw)
     kind, picks, note = choose(name, titles)
     if not picks:
         log("nothing to rip on %s: %s" % (name, note))
+        problem(name, note)
         notify("💿 Nothing ripped from %s: %s\nLog: %s" % (name, note, logf))
         return False
     out = RIPS / name
@@ -369,8 +385,36 @@ def handling_disc():
         BUSY.unlink(missing_ok=True)
 
 
+class SgIo(ctypes.Structure):  # struct sg_io_hdr
+    _fields_ = [("interface_id", ctypes.c_int), ("dxfer_direction", ctypes.c_int), ("cmd_len", ctypes.c_ubyte),
+                ("mx_sb_len", ctypes.c_ubyte), ("iovec_count", ctypes.c_ushort), ("dxfer_len", ctypes.c_uint),
+                ("dxferp", ctypes.c_void_p), ("cmdp", ctypes.c_void_p), ("sbp", ctypes.c_void_p),
+                ("timeout", ctypes.c_uint), ("flags", ctypes.c_uint), ("pack_id", ctypes.c_int),
+                ("usr_ptr", ctypes.c_void_p), ("status", ctypes.c_ubyte), ("masked_status", ctypes.c_ubyte),
+                ("msg_status", ctypes.c_ubyte), ("sb_len_wr", ctypes.c_ubyte), ("host_status", ctypes.c_ushort),
+                ("driver_status", ctypes.c_ushort), ("resid", ctypes.c_int), ("duration", ctypes.c_uint),
+                ("info", ctypes.c_uint)]
+
+
 def eject():
-    subprocess.run(["eject", DEV], capture_output=True)
+    if subprocess.run(["eject", DEV], capture_output=True).returncode == 0:
+        return
+    # In a snap, `eject` can't see or unmount the disc that the desktop opened. Ask the drive itself:
+    # allow removal, then open the tray.
+    try:
+        fd = os.open(DEV, os.O_RDWR | os.O_NONBLOCK)
+        try:
+            for command in (bytes([0x1E, 0, 0, 0, 0, 0]), bytes([0x1B, 0, 0, 0, 2, 0])):
+                cmd, sense = ctypes.create_string_buffer(command, 6), ctypes.create_string_buffer(32)
+                h = SgIo(interface_id=ord("S"), dxfer_direction=-1, cmd_len=6, mx_sb_len=32, timeout=30000,
+                         cmdp=ctypes.addressof(cmd), sbp=ctypes.addressof(sense))
+                fcntl.ioctl(fd, 0x2285, h)  # SG_IO
+            if h.status or h.host_status:
+                log("the drive refused to eject (status %d, %d)" % (h.status, h.host_status))
+        finally:
+            os.close(fd)
+    except OSError as e:
+        log("could not eject: %s" % e)
 
 
 def gui_open():
@@ -437,8 +481,12 @@ def watch():
     BUSY.unlink(missing_ok=True)  # left over from a run that was killed
     discard_interrupted()
     last = None  # identity of a disc we already handled, until it is removed
+    waiting = False  # the disc stays in until there is a MakeMKV key
+    KEY_NEEDED.unlink(missing_ok=True)
     while True:
         m = media()
+        if waiting and not KEY_NEEDED.exists():
+            last, waiting = None, False  # a key was entered: try the same disc again
         if m is None:
             last = None
         elif m != last and not PAUSED.exists() and not gui_open():
@@ -456,6 +504,7 @@ def watch():
                 seen = already_ripped(m[1])
                 if seen and not FORCE.exists():
                     log("skipped %s: ripped before (%s)" % (m[1], seen))
+                    problem(m[1], "you copied this disc before (%s)" % seen)
                     notify("⏭️ Skipped %s: this disc was ripped before (%s). Ejected without ripping.\n"
                            "Other side of a flipper, or a mix-up? To rip it again anyway: rip-auto again, "
                            "then put it back in." % (m[1], seen))
@@ -465,8 +514,15 @@ def watch():
                 try:
                     with handling_disc():
                         rip(m[1])
+                except NeedsKey as e:
+                    log("%s; %s stays in the drive" % (e, m[1]))
+                    KEY_NEEDED.touch()
+                    waiting = True
+                    notify("🔑 MakeMKV needs a key before it can read %s. Enter one and the disc is tried again." % m[1])
+                    continue
                 except Exception as e:
                     log("rip failed: %s" % e)
+                    problem(m[1], str(e))
                     notify("❌ Auto-rip failed: %s" % e)
                 eject()
         time.sleep(10)

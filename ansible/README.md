@@ -95,7 +95,7 @@ then run the playbook again:
 | `rip_upscale_4k` | `true` | upscale everything to 4K |
 | `rip_quality` | `20` | lower = better and bigger |
 | `rip_encoder` | auto | force one, e.g. `qsv_h265_10bit` or `x265_10bit` |
-| `rip_keep_days` | `3` | raw rips and local encodes go to the trash this long after filing |
+| `rip_keep_days` | `7` | raw rips are deleted this long after encoding, if SHARE has the film. Local encodes are deleted as soon as SHARE's copy is identical |
 | `rip_plex_sync` | `true` | rescan Plex after each film |
 
 ## Where things are

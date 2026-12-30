@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # rip-encode: watch MakeMKV's output folder and encode each finished rip with
-# the HandBrake "4K Butter" preset. Raw rips are moved to the trash KEEP_DAYS
-# after a successful encode.
+# the HandBrake "4K Butter" preset. Raw rips are deleted KEEP_DAYS
+# after a successful encode, once SHARE has the film.
 #
 #   rip-encode watch     run the watcher (systemd user service rip-encode.service)
 #   rip-encode once      encode whatever is pending, then exit
-#   rip-encode cleanup   trash raw rips encoded more than KEEP_DAYS ago (timer)
+#   rip-encode cleanup   delete raw rips encoded more than KEEP_DAYS ago, if SHARE has the film (timer)
 #   rip-encode retry     forget earlier failures so they are tried again
 #   rip-encode status    show the done and failed lists
 #   rip-encode held      discs not copied to SHARE yet, and why
@@ -15,7 +15,7 @@
 #                        tell it how to file a held disc, then copy it
 #
 # Finished discs are copied into the library (movies or TV folder) by
-# rip-publish; local encodes are trashed KEEP_DAYS after that copy.
+# rip-publish; local encodes are deleted once that copy is checked byte for byte.
 set -uo pipefail
 
 # Settings (KEY=value) from ~/.config/rip-encode/config.env; exported so
@@ -33,9 +33,9 @@ RIPS="${RIPS:-$HOME/Videos/RIPS}"
 OUT="${OUT:-$HOME/Videos/Encoded}"
 PRESET="${PRESET:-4K Butter}"
 PRESET_FILE="${PRESET_FILE:-$HOME/Documents/HandBrake/4K Butter.json}"
-KEEP_DAYS="${KEEP_DAYS:-3}"
+KEEP_DAYS="${KEEP_DAYS:-7}"      # raw rips, after encoding
 STATE="$HOME/.local/state/rip-encode"
-DONE="$STATE/done.tsv"      # src  out  epoch  kept|trashed
+DONE="$STATE/done.tsv"      # src  out  epoch  kept|deleted
 FAILED="$STATE/failed.tsv"  # src  epoch  reason
 LOGS="$STATE/logs"
 ENV_FILE="$HOME/.config/rip-encode/telegram.env"
@@ -249,7 +249,7 @@ encode() {
     log "done $rel in ${secs}s"
     notify "✅ Encoded: $rel
 $(human "$src") → $(human "$out") in $((secs/3600))h$(( (secs%3600)/60 ))m
-Raw rip goes to the trash in $KEEP_DAYS days."
+Raw rip is deleted in $KEEP_DAYS days."
     publish &   # copy this disc to SHARE now if it was its last rip (rip-publish locks itself)
   else
     rm -f -- "$part"
@@ -295,17 +295,22 @@ run_pending() {
   restore_gpu
 }
 
+# rip-publish marks an encode "deleted" only after comparing it with SHARE's copy.
+on_share() {
+  awk -F'\t' -v f="$1" '$2 == f && ($5 == "deleted" || $5 == "trashed") { ok = 1 } END { exit !ok }' "$STATE/published.tsv" 2>/dev/null
+}
+
 cleanup() {
   local now tmp src out when st
   now=$(date +%s); tmp=$(mktemp "$STATE/done.XXXX")
   while IFS=$'\t' read -r src out when st; do
     if [[ "$st" == kept ]] && (( now - when >= KEEP_DAYS * 86400 )); then
-      if [[ -f "$out" && -f "$src" ]]; then
-        gio trash -- "$src" && st=trashed && log "trashed $src"
+      if [[ -f "$src" ]] && on_share "$out"; then
+        rm -f -- "$src" && st=deleted && log "deleted $src"
         [[ "$(dirname "$src")" != "$RIPS" ]] &&
           rmdir --ignore-fail-on-non-empty -- "$(dirname "$src")" 2>/dev/null
       elif [[ ! -f "$src" ]]; then
-        st=trashed
+        st=deleted
       fi
     fi
     printf '%s\t%s\t%s\t%s\n' "$src" "$out" "$when" "$st" >> "$tmp"
@@ -332,7 +337,7 @@ case "${1:-}" in
     done
     ;;
   once)    run_pending; publish ;;
-  cleanup) cleanup; "$PUBLISH" cleanup ;;
+  cleanup) "$PUBLISH" cleanup; cleanup ;;
   file)    shift; "$PUBLISH" file "$@" ;;
   replace) shift; "$PUBLISH" replace "$@" ;;
   held)    "$PUBLISH" held ;;

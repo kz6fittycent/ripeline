@@ -17,7 +17,7 @@ rip_encoder: ""
 rip_upscale_4k: true
 rip_upscale_4k_on_cpu: false
 rip_quality: 20          # constant quality; lower = better and bigger
-rip_keep_days: 3         # raw rips/encodes go to the trash this long after being copied
+rip_keep_days: 7         # raw rips are deleted this long after encoding, once SHARE has the film
 
 # Plex on this machine: its token is read from Preferences.xml so new files
 # show up (and replaced ones disappear) right away. Set false to skip.

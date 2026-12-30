@@ -158,6 +158,14 @@ def story():
     picture("idle")
     assert w.idle.get_visible() and not w.work.get_visible() and w.calm.get_visible() and w.empty.get_visible()
 
+    put(state / "makemkv-key.needed")
+    yield lambda: w.key.get_revealed()
+    yield 600
+    picture("key")
+    assert w.idle.get_title() == "Waiting for a MakeMKV key"
+    (state / "makemkv-key.needed").unlink()
+    yield lambda: not w.key.get_revealed()
+
     w.set_default_size(380, 640)
     yield 600
     picture("narrow")

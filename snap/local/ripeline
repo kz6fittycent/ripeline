@@ -20,7 +20,7 @@ When it isn't sure
   ripeline retry           try failed conversions again
 
 Settings
-  ripeline key KEY         your MakeMKV key (Blu-rays need one after the trial)
+  ripeline key KEY         your MakeMKV key, when it asks for one
   ripeline set             show the settings
   ripeline set library FOLDER
   ripeline set quality 20          lower is better and bigger
@@ -297,9 +297,14 @@ def overview():
         held = json.loads((STATE / "held.json").read_text())
     except (OSError, ValueError):
         held = {}
+    try:
+        problem = json.loads((STATE / "problem.json").read_text())
+    except (OSError, ValueError):
+        problem = None
     finished = [{"disc": r[0], "path": r[2], "time": int(r[3])} for r in rows("published.tsv") if len(r) >= 5]
     return {"running": bool(running()), "paused": (STATE / "auto-rip.paused").exists(),
             "scanning": (STATE / "auto-rip.busy").exists() and not copying,
+            "key_needed": (STATE / "makemkv-key.needed").exists(), "problem": problem,
             "copying": copying, "waiting": waiting, "converting": converting,
             "held": [{"disc": d, "why": w} for d, w in held.items()], "failed": failed,
             "finished": sorted(finished, key=lambda f: -f["time"])[:100]}
@@ -313,6 +318,10 @@ def status(as_json=False):
     print("RipeLine is %s." % ("watching the drive" if o["running"] else "not running. Start it with: ripeline start"))
     if o["paused"]:
         print("New discs are left alone until: ripeline resume")
+    if o["key_needed"]:
+        print("MakeMKV needs a key before it can read discs. Enter it with: ripeline key KEY")
+    if o["problem"]:
+        print("%s was not copied: %s" % (o["problem"]["disc"], o["problem"]["why"]))
     for c in o["copying"]:
         print("Copying %s: %.1f GB so far" % (c["disc"], c["bytes"] / 1e9))
     for c in o["converting"]:
@@ -378,7 +387,10 @@ def main(args):
         prepare()
         return script("rip-encode", cmd, *rest)
     if cmd == "key" and len(rest) == 1:
-        return script("makemkvcon", "reg", rest[0])
+        code = script("makemkvcon", "reg", rest[0])
+        if code == 0:
+            (STATE / "makemkv-key.needed").unlink(missing_ok=True)  # a waiting disc is tried again
+        return code
     if cmd == "set":
         return change(rest)
     simple = {"status": status, "doctor": doctor, "start": start, "stop": stop, "run": run}

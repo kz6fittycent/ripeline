@@ -21,6 +21,7 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 APP_ID = "io.github.kz6fittycent.ripeline"
 COMMAND = os.environ.get("RIPELINE_COMMAND") or (SNAP + "/bin/ripeline" if SNAP else "ripeline")
 SITE = "https://github.com/kz6fittycent/ripeline"
+KEY_SITE = "https://forum.makemkv.com/forum/viewtopic.php?f=5&t=1053"
 REFRESH = 2  # seconds
 SMALL_WORDS = {"a", "an", "and", "at", "by", "for", "in", "of", "on", "or", "the", "to", "vs"}
 
@@ -311,8 +312,9 @@ class SettingsDialog(Adw.PreferencesDialog):
         video.add(encoder)
         p.add(video)
 
-        mkv = Adw.PreferencesGroup(title="MakeMKV", description="Blu-rays need a key once MakeMKV's trial ends. "
-                                                                "DVDs work without one.")
+        mkv = Adw.PreferencesGroup(title="MakeMKV", description="MakeMKV stops reading discs when its trial or its version runs out. "
+                                                                "A key gets it going again: buy one, or use the free one from its forum.")
+        mkv.set_header_suffix(button("Get a key", lambda: Gtk.UriLauncher.new(KEY_SITE).launch(window, None, None)))
         self.key = Adw.PasswordEntryRow(title="Key", show_apply_button=True)
         self.key.connect("apply", self.save_key)
         mkv.add(self.key)
@@ -374,6 +376,8 @@ class Window(Adw.ApplicationWindow):
         # Now
         self.error = Adw.Banner(title="")
         self.setup = Adw.Banner(title="RipeLine needs a few permissions first", button_label="Set up")
+        self.key = Adw.Banner(title="MakeMKV needs a key before it can read discs", button_label="Enter key")
+        self.key.connect("button-clicked", lambda _b: app.settings())
         self.setup.connect("button-clicked", lambda _b: SetupDialog(self).present(self))
         watch = Adw.PreferencesGroup()
         self.watch = Adw.SwitchRow(title="Copy discs automatically",
@@ -386,6 +390,7 @@ class Window(Adw.ApplicationWindow):
         now = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         now.append(self.error)
         now.append(self.setup)
+        now.append(self.key)
         now.append(page(watch, self.idle, self.work, self.waiting))
 
         # Needs you
@@ -509,9 +514,17 @@ class Window(Adw.ApplicationWindow):
         self.waiting.show(s["waiting"], lambda d: Adw.ActionRow(title=text(nice_name(d) or d), subtitle="Waiting to be converted"))
 
         self.idle.set_visible(not jobs and not s["waiting"])
+        self.key.set_revealed(s["key_needed"])
+        p = s["problem"]
         if s["scanning"] and s["running"]:
             self.idle.set_title("Reading the disc")
             self.idle.set_description("This takes a minute or two.")
+        elif s["key_needed"]:
+            self.idle.set_title("Waiting for a MakeMKV key")
+            self.idle.set_description("Leave the disc in. RipeLine tries it again once you enter the key.")
+        elif on and p and time.time() - p["time"] < 3600:
+            self.idle.set_title("%s wasn't copied" % (nice_name(p["disc"]) or p["disc"]))
+            self.idle.set_description(text(plain_reason(p["why"]) + ".\nYou can put in another disc."))
         elif on:
             self.idle.set_title("Put in a disc")
             self.idle.set_description("RipeLine copies it, converts it and adds it to your library.")
