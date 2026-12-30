@@ -329,7 +329,7 @@ class SettingsDialog(Adw.Dialog):
         self.folder.add_suffix(button("Choose…", self.choose))
         files.add(self.folder)
 
-        video = Adw.PreferencesGroup(title="Video", description="These count from the next disc on.")
+        video = Adw.PreferencesGroup(title="Video", description="Films are saved as H.265 (HEVC) video in MP4 files. Changes count from the next conversion on.")
         self.quality = Adw.SpinRow.new_with_range(10, 35, 1)
         self.quality.set_title("Quality")
         self.quality.set_value(values["quality"])
@@ -368,7 +368,7 @@ class SettingsDialog(Adw.Dialog):
             best = self.values["encoders"][:1]
             return "Automatic" + (": " + self.encoder_words(best[0]) if best else "")
         maker = {"nvenc": "NVIDIA graphics card", "qsv": "Intel graphics", "x265": "Processor (slow)"}
-        return maker.get(name.split("_")[0], name) + (", 10-bit color" if name.endswith("10bit") else ", 8-bit color")
+        return maker.get(name.split("_")[0], name) + (", H.265 10-bit" if name.endswith("10bit") else ", H.265 8-bit")
 
     def result(self, ok, _out, err):
         self.toasts.add_toast(Adw.Toast(title="Saved" if ok else text(err.strip().split("\n")[0] or "That didn't work."),

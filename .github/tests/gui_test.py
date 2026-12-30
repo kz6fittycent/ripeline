@@ -155,8 +155,8 @@ def story():
     yield lambda: isinstance(dialog(), gui.SettingsDialog)
     yield 600
     picture("settings")
-    assert dialog().encoder.get_subtitle() == "Automatic: NVIDIA graphics card, 10-bit color", dialog().encoder.get_subtitle()
-    assert dialog().encoder.get_selected_item().get_string() == "Automatic: NVIDIA graphics card, 10-bit color"
+    assert dialog().encoder.get_subtitle() == "Automatic: NVIDIA graphics card, H.265 10-bit", dialog().encoder.get_subtitle()
+    assert dialog().encoder.get_selected_item().get_string() == "Automatic: NVIDIA graphics card, H.265 10-bit"
     row = dialog().encoder
     row.activate()
     yield 800
@@ -171,7 +171,7 @@ def story():
             labels(child)
             child = child.get_next_sibling()
     labels(row)
-    assert ("NVIDIA graphics card, 10-bit color", False) in shown, shown
+    assert ("NVIDIA graphics card, H.265 10-bit", False) in shown, shown
     assert not any(cut for _, cut in shown), shown
     row.activate()
     yield 400
