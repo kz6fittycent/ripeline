@@ -76,6 +76,9 @@ apps:
   gui:
     command: bin/ripeline-gui
     extensions: [gnome]
+    # Only GNOME's libraries here: HandBrake's older ones would be found first and break GTK.
+    environment:
+      LD_LIBRARY_PATH: $SNAP_LIBRARY_PATH
     # It starts the same watcher as the command, so it needs the same plugs.
     plugs:
       - hardware-observe
