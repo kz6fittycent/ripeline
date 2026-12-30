@@ -19,7 +19,7 @@ Windows. They should never need a terminal, a config file, Telegram or an AI ass
 - **The code does the checking.** Lengths, sizes and hashes are verified by RipeLine, whoever asked for the change.
 - **Changes can be undone.** Replaced library files are kept for a while before they are deleted.
 - **AI and sharing are optional.** Both are off until the user turns them on. Film names are looked up online by default,
-  which sends only the words in the disc's name, and can be turned off.
+  which sends only the main film's size and the words in the disc's name, and can be turned off.
 
 ## Where we are
 
@@ -79,26 +79,17 @@ almost nothing to the download. Ripping runs in the background, so closing the w
 
 ### 3. Names and the disc database
 
-- [x] Look up a film's title and year in Wikidata, by the disc's name and exact length. File it only when one film fits;
-      otherwise ask, with the best guesses filled in
-- [ ] The same for TV shows and seasons
-- [ ] Discs that only carry a studio code (`WHG0NNW1`): use the disc database below
+- [x] Recognise the exact disc in [TheDiscDb](https://thediscdb.com), a public, community-built list with an MIT license.
+      The main film's size and length, as MakeMKV reports them, are enough, even when the disc's name is only a studio
+      code like `WHG0NNW1`. Tested on 65 discs: it knew 14 and got all 14 right
+- [x] Otherwise look up the title and year in Wikidata, by the disc's name and the film's length. File it only when one
+      film fits; if none does, ask, with the best guesses filled in
+- [ ] TV shows: TheDiscDb also knows which title is which episode
+- [ ] Use it to pick the right title on discs with many decoys
+- [ ] Help people add a disc that TheDiscDb doesn't have. It takes contributions on its website; ask its maintainers
+      before building anything that sends them automatically
 
-A public record of what is on each disc, so a problem solved once is solved for everyone.
-
-- [ ] **First:** check whether [TheDiscDb](https://forum.makemkv.com/forum/viewtopic.php?f=1&p=109559&t=25445) is active,
-      how its data is licensed, and whether it covers DVDs. Also check the DVD checksum database from
-      [Automatic Ripping Machine](https://www.github.com/automatic-ripping-machine). Contribute there if it fits,
-      and keep only what is missing here.
-- [ ] Record format: one small text file per disc
-- [ ] Look the disc up before guessing
-- [ ] Share a correction from the GUI, only after the user says yes
-
-A record would hold the disc label, a fingerprint built from title lengths and sizes, the film or show and year,
-a TMDB or IMDb ID, and what each title is (main film, part 2 of 2, episode, extra, credits language).
-
-Never included: video, audio, artwork, decryption keys, or anything about the person or their library. Data is only
-copied from sources whose license allows it.
+RipeLine won't start a database of its own: TheDiscDb already does this well, and one shared list is better than two.
 
 ### 4. Snap
 
@@ -143,7 +134,7 @@ Lets an assistant the user already has help with odd discs. RipeLine works fully
 | Tools | Permission |
 |---|---|
 | Status, scans, held discs, compare titles, view frames, explain a failed rip, database lookup | Read-only |
-| Name, file, re-rip, join, replace, submit to the database | Asks the user first |
+| Name, file, re-rip, join, replace | Asks the user first |
 
 - [ ] **First use: naming a disc the lookup couldn't.** The assistant gets the disc's titles, lengths, languages and a few
       frames, and suggests an answer. RipeLine checks it against the film's real length before filing
@@ -158,6 +149,5 @@ Disc labels, file names and database entries are untrusted: they are data, never
 
 - **MakeMKV's terms:** its EULA allows repackaging the Linux version if the program files and license stay unchanged,
   which covers the MakeMKV snap. RipeLine itself wouldn't contain any of it.
-- **Where the database lives:** in this repo, its own repo, or an existing project.
 - **Damaged discs:** can a `ddrescue` copy be ripped reliably, given the discs' copy protection?
 - **Other media servers:** Plex only at first, or Jellyfin as well?

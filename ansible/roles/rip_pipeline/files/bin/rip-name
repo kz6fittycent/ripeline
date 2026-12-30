@@ -1,11 +1,16 @@
 #!/usr/bin/python3 -I
-"""rip-name: which film is this disc? Looks it up in Wikidata by its name and exact length.
+"""rip-name: which film is this disc?
 
-  rip-name NAME MINUTES     prints the answer as JSON
+  rip-name NAME MINUTES [BYTES:SECONDS]     prints the answer as JSON
+
+First it asks TheDiscDb, a public list of discs, for a title with exactly this size and length (as
+MakeMKV reports them). That works even when the disc's name is only a code: NAME can be empty.
+Then it looks in Wikidata for the disc's name and the film's length.
 
 The answer is {"sure": "Title (Year)" or "", "guesses": ["Title (Year)", ...]}. "sure" is only
-filled in when one film fits both the name and the length. Anything else is for a person to decide.
-Wikidata is free and needs no account. It only gets the words from the disc's name.
+filled in when exactly one film fits. Anything else is for a person to decide. "retry" is there when
+a database could not be reached. Both are free and need no account. TheDiscDb only gets the size, and
+Wikidata only the words from the disc's name.
 """
 import json
 import re
@@ -16,6 +21,7 @@ import urllib.parse
 import urllib.request
 
 API = "https://www.wikidata.org/w/api.php?"
+DISCS = "https://thediscdb.com/graphql"
 AGENT = "RipeLine (https://github.com/kz6fittycent/ripeline)"
 FILM = " haswbstatement:P31=Q11424|P31=Q24869|P31=Q29168811|P31=Q202866|P31=Q506240"
 # Pornographic films have no place in a list of guesses.
@@ -36,10 +42,14 @@ def words(name):
 
 
 def get(**params):
-    url = API + urllib.parse.urlencode({**params, "format": "json"})
+    return fetch(urllib.request.Request(API + urllib.parse.urlencode({**params, "format": "json"}),
+                                        headers={"User-Agent": AGENT}))
+
+
+def fetch(request):
     for wait in (5, 15, 30, None):
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": AGENT}), timeout=20) as r:
+            with urllib.request.urlopen(request, timeout=20) as r:
                 return json.load(r)
         except urllib.error.HTTPError as e:
             if e.code not in (429, 503) or wait is None:
@@ -86,7 +96,7 @@ def pick(wanted, minutes, films):
         name_fit = max(fit(wanted, n) for n in f["names"])
         off = min((abs(m - minutes) for m in f["mins"]), default=None)
         if name_fit:
-            scored.append((name_fit, off, "%s (%d)" % (re.sub(r'[<>:"/\\|?*]+', " -", f["names"][0]).replace("  ", " "), f["years"][0]), f["known"]))
+            scored.append((name_fit, off, file_name(f["names"][0], f["years"][0]), f["known"]))
     # Credits, extended cuts and rounding: Wikidata is often a few minutes off. The same name allows
     # more of that than half a name does.
     same = [s for s in scored if s[0] == 2 and s[1] is not None and s[1] <= 7]
@@ -106,7 +116,55 @@ def pick(wanted, minutes, films):
     return {"sure": sure, "guesses": list(dict.fromkeys(s[2] for s in order))[:5]}
 
 
-def lookup(name, minutes):
+def file_name(title, year):
+    return "%s (%d)" % (re.sub(r'\s*[<>:"/\\|?*]+\s*', " - ", title).strip(" -"), year)
+
+
+def discs_with(size):
+    """What TheDiscDb knows with a title of exactly this many bytes."""
+    query = ("query($size: Long!) { mediaItems(where: { releases: { some: { discs: { some: { disc: { titles: "
+             "{ some: { size: { eq: $size } } } } } } } } }, first: 20) { nodes { title year type "
+             "releases { discs { titles { size duration } } } } } }")
+    answer = fetch(urllib.request.Request(DISCS, json.dumps({"query": query, "variables": {"size": size}}).encode(),
+                                          {"Content-Type": "application/json", "User-Agent": AGENT}))
+    if answer.get("errors"):
+        raise ValueError("TheDiscDb: %s" % answer["errors"][0].get("message"))
+    return answer["data"]["mediaItems"]["nodes"]
+
+
+def same_disc(size, seconds, items):
+    """(films, other things) that have a title with this exact size and length."""
+    films, others = set(), set()
+    for item in items:
+        for t in (t for r in item["releases"] or [] for d in r["discs"] or [] for t in d["titles"] or []):
+            h, m, s = ([0, 0, 0] + [int(x) for x in re.findall(r"\d+", t["duration"] or "")])[-3:]
+            if t["size"] == size and abs(h * 3600 + m * 60 + s - seconds) <= 2:
+                if item["type"] == "Movie" and item["year"]:
+                    films.add(file_name(item["title"], item["year"]))
+                else:
+                    others.add(item["title"])
+    return sorted(films), sorted(others)
+
+
+def lookup(name, minutes, size=0, seconds=0):
+    failed = ""
+    if size >= 1e9:  # small extras can have the same size by chance; whole films don't
+        try:
+            films, others = same_disc(size, seconds, discs_with(size))
+            if films or others:
+                return {"sure": films[0] if len(films) == 1 and not others else "", "guesses": films}
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            failed = "TheDiscDb: %s" % e
+    try:
+        answer = by_name(name, minutes)
+    except (OSError, ValueError, KeyError) as e:
+        failed, answer = "Wikidata: %s" % e, {"sure": "", "guesses": []}
+    if failed and not answer["sure"]:
+        answer["retry"] = failed
+    return answer
+
+
+def by_name(name, minutes):
     wanted = words(name)
     answer = {"sure": "", "guesses": []}
     # A_TEAM_FD: when nothing has that name, the last bit may be a studio's code.
@@ -118,6 +176,7 @@ def lookup(name, minutes):
 
 if __name__ == "__main__":
     args = [a for a in sys.argv[1:] if a != "--"]
-    if len(args) != 2:
+    if len(args) not in (2, 3):
         sys.exit(__doc__)
-    print(json.dumps(lookup(args[0], float(args[1])), ensure_ascii=False))
+    exact = [int(n) for n in args[2].split(":")] if len(args) == 3 else []
+    print(json.dumps(lookup(args[0], float(args[1]), *exact), ensure_ascii=False))

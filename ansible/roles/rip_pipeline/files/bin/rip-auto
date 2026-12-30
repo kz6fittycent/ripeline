@@ -57,6 +57,7 @@ RIPS = Path(os.environ.get("RIPS", HOME / "Videos/RIPS"))
 MAKEMKVCON = os.environ.get("MAKEMKVCON", "/snap/bin/makemkvcon")
 MINLEN = 300  # seconds; same value for info and mkv so title numbers match
 STATE = HOME / ".local/state/rip-encode"
+DISCS = STATE / "discs.json"
 PAUSED = STATE / "auto-rip.paused"
 FORCE = STATE / "auto-rip.again"  # rip the next disc even if its label was ripped before
 LOGS = STATE / "logs"
@@ -214,11 +215,30 @@ def disc_info():
     return parse_info(r.stdout), r.stdout
 
 
+def known_discs():
+    """Folder name -> its ripped titles, for every disc so far."""
+    try:
+        return json.loads(DISCS.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def remember(name, picks):
+    """Keep the exact sizes and lengths MakeMKV reported: together they tell which disc this is."""
+    discs = known_discs()
+    discs[name] = {Path(t["file"]).stem: [t["bytes"], t["secs"]] for t in picks if t["file"]}
+    tmp = DISCS.with_suffix(".tmp")
+    tmp.write_text(json.dumps(discs, indent=1))
+    tmp.replace(DISCS)
+
+
 def folder_name(label, disc):
     name = disc.get(32) or label or disc.get(2) or "DISC_%s" % time.strftime("%Y%m%d_%H%M")
     name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip(" .") or "DISC"
     base, n = name, 2
-    while (RIPS / name).exists():
+    # Different discs can share a name like DVD_VIDEO, so never use one of those twice.
+    used = set(known_discs()) if generic_label(name) else set()
+    while (RIPS / name).exists() or name in used:
         name, n = "%s_%d" % (base, n), n + 1
     return name
 
@@ -313,6 +333,7 @@ def rip(label):
         problem(name, note)
         notify("💿 Nothing ripped from %s: %s\nLog: %s" % (name, note, logf))
         return False
+    remember(name, picks)
     out = RIPS / name
     out.mkdir(parents=True)
     marker = out / ".ripping"

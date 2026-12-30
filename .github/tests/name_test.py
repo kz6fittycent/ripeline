@@ -29,4 +29,41 @@ for label, minutes, films, sure in (
     assert got["sure"] == sure, (label, minutes, got)
 assert rip_name.pick(["parody"], 90, [film("Parody XXX", 2010, 90)])["guesses"] == []
 assert rip_name.words("WALK_THE_LINE_16X9_WS") == ["walk", "the", "line"]
+
+
+def disc(title, year, size, length, kind="Movie"):
+    return {"title": title, "year": year, "type": kind, "releases": [{"discs": [{"titles": [{"size": size, "duration": length}]}]}]}
+
+
+HOGS = disc("Wild Hogs", 2007, 4789846016, "1:39:26")
+answers = {}
+rip_name.discs_with = lambda size: answers["discs"]
+rip_name.by_name = lambda name, minutes: answers["name"]
+
+
+def down(*_args):
+    raise OSError("offline")
+
+
+ask, named = {"sure": "", "guesses": []}, {"sure": "Wild Hogs (2007)", "guesses": []}
+for discs, by_name, sure, retry in (
+        ([HOGS], ask, "Wild Hogs (2007)", False),
+        ([HOGS, HOGS], ask, "Wild Hogs (2007)", False),                                       # two releases of it
+        ([HOGS, disc("Other", 2000, 4789846016, "1:39:26")], ask, "", False),                 # two films
+        ([disc("Other", 2000, 4789846016, "2:10:00")], ask, "", False),                       # same size by chance
+        ([disc("A Show", 2000, 4789846016, "1:39:26", "Series")], named, "", False),          # not a film
+        ([], named, "Wild Hogs (2007)", False)):
+    answers.update(discs=discs, name=by_name)
+    got = rip_name.lookup("WHG0NNW1", 99.6, 4789846016, 5966)
+    assert (got["sure"], "retry" in got) == (sure, retry), (discs, got)
+answers.update(discs=[HOGS], name=ask)
+assert rip_name.lookup("", 0, 40000000, 5966)["sure"] == ""  # an extra: too small to trust
+rip_name.discs_with = down
+assert "retry" in rip_name.lookup("WHG0NNW1", 99.6, 4789846016, 5966)  # TheDiscDb is down and the name is no help
+answers["name"] = named
+assert rip_name.lookup("WILD_HOGS", 99.6, 4789846016, 5966) == named    # the name is enough
+rip_name.by_name = down
+assert "retry" in rip_name.lookup("WHG0NNW1", 99.6)
+assert rip_name.file_name("The Santa Clause 3: The Escape Clause", 2006) == "The Santa Clause 3 - The Escape Clause (2006)"
+
 print("Name test passed")

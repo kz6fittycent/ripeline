@@ -269,20 +269,25 @@ def coded_label(disc, stems):
 # How a film without a year gets its name: "lookup" asks Wikidata, "ask" holds it for a person.
 # Empty: keep the disc's name, for setups where Plex corrects it afterwards.
 FILM_NAMES = os.environ.get("FILM_NAMES", "")
+DISCS = STATE / "discs.json"              # disc -> exact size and length of its titles, from rip-auto
 GUESSES = STATE / "film-names.json"       # disc -> what the lookup said
 
 
-def film_name(disc, name, seconds):
+def film_name(disc, name, longest, seconds):
     """(name with year, "") when it is certain, else ("", why a person has to say it)."""
     if FILM_NAMES != "lookup":
         return "", "which film is this?"
     known = jload(GUESSES)
     answer = known.get(disc)
     if not answer or answer.get("retry", time.time() + 1) <= time.time():
-        r = subprocess.run([str(Path(__file__).resolve().with_name("rip-name")), "--", name, "%.2f" % (seconds / 60)],
+        r = subprocess.run([str(Path(__file__).resolve().with_name("rip-name")), "--", name, "%.2f" % (seconds / 60)]
+                           + ["%d:%d" % tuple(t) for t in [jload(DISCS).get(disc, {}).get(longest.stem)] if t],
                            capture_output=True, text=True)
         try:
             answer = json.loads(r.stdout)
+            if "retry" in answer:
+                log("film lookup: %s" % answer["retry"])
+                answer["retry"] = time.time() + 900
             log("%s looked up as %r: %s" % (disc, name, answer["sure"] or "not sure, guesses %s" % answer["guesses"]))
         except (ValueError, KeyError):
             log("film lookup failed: %s" % (r.stderr.strip().split("\n")[-1:] or "no answer"))
@@ -322,6 +327,12 @@ def classify(disc, files):
         # The label is a code (PPL1NNE1): fall back to the title name on the disc.
         # No year in it; plex_sync renames the file to Plex's "Title (Year)".
         name = disc_title([longest.stem]) if kind == "movie" else ""
+        if not name and kind == "movie" and FILM_NAMES == "lookup":
+            title, why = film_name(disc, "", longest, durs[longest])  # by its exact size
+            if title:
+                return [(longest, MOVIES / (title + ".mp4"))], None
+            if "online" in why:
+                return None, why
         if not name:
             return None, ("the disc has no real name (%r is a placeholder label), so it can't be named for Plex"
                           % disc)
@@ -336,7 +347,7 @@ def classify(disc, files):
         if not title:
             return None, "could not make a movie title from %r" % disc
         if FILM_NAMES and not (ov or {}).get("title") and not YEAR.search(title):
-            title, why = film_name(disc, name, durs[longest])
+            title, why = film_name(disc, name, longest, durs[longest])
             if not title:
                 return None, why
         return [(longest, MOVIES / (title + ".mp4"))], None
