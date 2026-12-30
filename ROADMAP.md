@@ -100,7 +100,7 @@ RipeLine won't start a database of its own: TheDiscDb already does this well, an
 - [x] HandBrake inside the snap, tested on the processor
 - [ ] Hardware encoding inside the snap, tested on Intel and on NVIDIA
 - [x] First version for the terminal: a video goes from rip to library
-- [ ] Rip a real disc with it
+- [x] Rip a real disc with it (a DVD, 2026-12-29)
 - [ ] Background service and disc detection under confinement
 - [ ] Library on a local folder, a removable drive or a network share
 - [ ] Store requests: automatic connection to the MakeMKV snap, and drive write access
