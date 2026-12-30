@@ -10,7 +10,8 @@ description: |
 
   - Picks the main film, or every episode on a TV disc.
   - Converts to H.265 on an Intel or NVIDIA graphics card, or on the processor.
-  - Names files the way Plex and Jellyfin expect.
+  - Looks up the film's title and year, and names files the way Plex and
+    Jellyfin expect.
   - Asks when it isn't sure, instead of filing a disc wrongly.
 
   Before the first disc
@@ -209,7 +210,7 @@ parts:
     source: ansible/roles/rip_pipeline/files
     source-type: local
     override-build: |
-      install -Dm755 -t "$CRAFT_PART_INSTALL/bin" bin/rip-auto bin/rip-encode bin/rip-publish
+      install -Dm755 -t "$CRAFT_PART_INSTALL/bin" bin/rip-auto bin/rip-encode bin/rip-name bin/rip-publish
       # Hints name the command people have here.
       sed -i -E 's/rip-encode (file|replace|retry)\b/ripeline \1/g; s/rip-auto again/ripeline again/g; s/ \(or ripeline retry\)//; s#/retry\b#ripeline retry#g' \
         "$CRAFT_PART_INSTALL"/bin/rip-*

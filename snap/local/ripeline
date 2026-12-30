@@ -26,6 +26,7 @@ Settings
   ripeline set quality 20          lower is better and bigger
   ripeline set upscale on|off      enlarge everything to 4K
   ripeline set encoder auto|NAME
+  ripeline set lookup on|off       look up film names online (Wikidata)
 """
 import fcntl
 import json
@@ -50,7 +51,7 @@ LOCK = STATE / "ripeline.lock"
 LOG = STATE / "ripeline.log"
 BIN = SNAP / "bin"
 BASE = REAL_HOME / "Videos/RipeLine"
-DEFAULTS = {"library": str(BASE / "Library"), "quality": 20, "upscale": False, "encoder": "auto"}
+DEFAULTS = {"library": str(BASE / "Library"), "quality": 20, "upscale": False, "encoder": "auto", "lookup": True}
 ENCODERS = ("qsv_h265_10bit", "qsv_h265", "nvenc_h265_10bit", "nvenc_h265", "x265_10bit")
 
 
@@ -100,7 +101,8 @@ def prepare():
     if library == Path(DEFAULTS["library"]):
         library.mkdir(parents=True, exist_ok=True)
     CONFIG.write_text("# Written by RipeLine. Change it with: ripeline set\n"
-                      "RIPS=%s\nOUT=%s\nSHARE=%s\n" % (BASE / "Rips", BASE / "Encoded", library))
+                      "RIPS=%s\nOUT=%s\nSHARE=%s\nFILM_NAMES=%s\n"
+                      % (BASE / "Rips", BASE / "Encoded", library, "lookup" if s["lookup"] else "ask"))
     encoder = pick_encoder(s["encoder"])
     preset = json.loads((SNAP / "share/preset.json").read_text())
     p = preset["PresetList"][0]
@@ -301,12 +303,16 @@ def overview():
         problem = json.loads((STATE / "problem.json").read_text())
     except (OSError, ValueError):
         problem = None
+    try:
+        names = json.loads((STATE / "film-names.json").read_text())
+    except (OSError, ValueError):
+        names = {}
     finished = [{"disc": r[0], "path": r[2], "time": int(r[3])} for r in rows("published.tsv") if len(r) >= 5]
     return {"running": bool(running()), "paused": (STATE / "auto-rip.paused").exists(),
             "scanning": (STATE / "auto-rip.busy").exists() and not copying,
             "key_needed": (STATE / "makemkv-key.needed").exists(), "problem": problem,
             "copying": copying, "waiting": waiting, "converting": converting,
-            "held": [{"disc": d, "why": w} for d, w in held.items()], "failed": failed,
+            "held": [{"disc": d, "why": w, "guesses": names.get(d, {}).get("guesses", [])} for d, w in held.items()], "failed": failed,
             "finished": sorted(finished, key=lambda f: -f["time"])[:100]}
 
 
@@ -332,6 +338,8 @@ def status(as_json=False):
         print("\nNeeds you:")
         for h in o["held"]:
             print("  %s: %s" % (h["disc"], h["why"]))
+            if h["guesses"]:
+                print("    maybe: " + ", ".join(h["guesses"]))
         print("  Name one with: ripeline file DISC movie \"Title (Year)\"")
     if o["failed"]:
         print("\nFailed:")
@@ -363,7 +371,7 @@ def change(args):
         if not value.isdigit() or not 10 <= int(value) <= 35:
             sys.exit("Quality is a number from 10 (best) to 35 (smallest).")
         value = int(value)
-    elif key == "upscale":
+    elif key in ("upscale", "lookup"):
         if value not in ("on", "off"):
             sys.exit("Say on or off.")
         value = value == "on"

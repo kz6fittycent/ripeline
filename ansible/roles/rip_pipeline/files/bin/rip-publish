@@ -266,6 +266,36 @@ def coded_label(disc, stems):
     return ""
 
 
+# How a film without a year gets its name: "lookup" asks Wikidata, "ask" holds it for a person.
+# Empty: keep the disc's name, for setups where Plex corrects it afterwards.
+FILM_NAMES = os.environ.get("FILM_NAMES", "")
+GUESSES = STATE / "film-names.json"       # disc -> what the lookup said
+
+
+def film_name(disc, name, seconds):
+    """(name with year, "") when it is certain, else ("", why a person has to say it)."""
+    if FILM_NAMES != "lookup":
+        return "", "which film is this?"
+    known = jload(GUESSES)
+    answer = known.get(disc)
+    if not answer or answer.get("retry", time.time() + 1) <= time.time():
+        r = subprocess.run([str(Path(__file__).resolve().with_name("rip-name")), "--", name, "%.2f" % (seconds / 60)],
+                           capture_output=True, text=True)
+        try:
+            answer = json.loads(r.stdout)
+            log("%s looked up as %r: %s" % (disc, name, answer["sure"] or "not sure, guesses %s" % answer["guesses"]))
+        except (ValueError, KeyError):
+            log("film lookup failed: %s" % (r.stderr.strip().split("\n")[-1:] or "no answer"))
+            answer = {"sure": "", "guesses": [], "retry": time.time() + 900}
+        known[disc] = answer
+        jsave(GUESSES, known)
+    if answer["sure"]:
+        return answer["sure"], ""
+    if "retry" in answer:
+        return "", "could not look up the film online. It tries again every 15 minutes, or you can name it"
+    return "", "which film is this?"
+
+
 def classify(disc, files):
     """Return (plan, reason). plan = list of (encoded file, dest path) or None if held."""
     ov = jload(OVERRIDES).get(disc)
@@ -305,6 +335,10 @@ def classify(disc, files):
         title = (ov or {}).get("title") or clean(name)
         if not title:
             return None, "could not make a movie title from %r" % disc
+        if FILM_NAMES and not (ov or {}).get("title") and not YEAR.search(title):
+            title, why = film_name(disc, name, durs[longest])
+            if not title:
+                return None, why
         return [(longest, MOVIES / (title + ".mp4"))], None
 
     # TV

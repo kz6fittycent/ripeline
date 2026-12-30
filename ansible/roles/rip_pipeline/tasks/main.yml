@@ -105,7 +105,7 @@
     owner: "{{ rip_user }}"
     group: "{{ rip_user }}"
     mode: "0755"
-  loop: [rip-auto, rip-encode, rip-publish, rip-bot]
+  loop: [rip-auto, rip-encode, rip-name, rip-publish, rip-bot]
   register: rip_scripts
 
 - name: systemd user units

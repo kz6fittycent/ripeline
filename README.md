@@ -40,7 +40,8 @@ If something is missing, RipeLine shows a **Set up** button with the commands to
 ## Use it
 
 1. **Put in a disc.** RipeLine ejects it when it's copied. You can put in the next one right away.
-2. **Check "Needs you".** If a disc has a meaningless name, RipeLine asks what it is instead of guessing.
+2. **Check "Needs you".** RipeLine looks up the film's title and year online. When it isn't sure, it asks you, usually with
+   the right answer already filled in.
 3. **Watch it.** Films are in `Videos/RipeLine/Library`, in the `Movies` and `TV Shows` folders. Add those to Plex or
    Jellyfin, or just open the files.
 

@@ -128,6 +128,15 @@ def story():
     d.apply()
     yield lambda: "file ELEPHANTS_DREAM movie Elephants Dream (2006)" in calls()
 
+    d = gui.NameDialog(w, "RED", "Which film is this?", ["RED (2010)", "Three Colors - Red (1994)", "Red Dawn (1984)"])
+    d.present(w)
+    yield 800
+    picture("guesses")
+    assert (d.name.get_text(), d.year.get_text()) == ("RED", "2010") and d.save.get_sensitive()
+    d.take("Three Colors - Red (1994)")
+    d.apply()
+    yield lambda: "file RED movie Three Colors - Red (1994)" in calls()
+
     d = gui.NameDialog(w, "PLANET_S2", "")
     d.present(w)
     d.kind.set_selected(1)
