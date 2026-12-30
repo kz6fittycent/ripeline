@@ -131,21 +131,19 @@ What follows from that design:
 
 ### 5. MCP server
 
-Lets an assistant the user already has help with odd discs. RipeLine works fully without it.
+Lets an assistant the user already has help with odd discs. RipeLine works fully without it. `ripeline mcp` speaks the
+2026-07-28 protocol, and the older ones that start with a handshake.
 
-| Tools | Permission |
-|---|---|
-| Status, scans, held discs, compare titles, view frames, explain a failed rip, database lookup | Read-only |
-| Name, file, re-rip, join, replace | Asks the user first |
-
-- [ ] **First use: naming a disc the lookup couldn't.** The assistant gets the disc's titles, lengths, languages and a few
-      frames, and suggests an answer. RipeLine checks it against the film's real length before filing
-- [ ] Read-only tools
-- [ ] Tools that change things, with approval
+- [x] **Naming a disc the lookup couldn't.** The assistant gets the disc's lengths, languages and a few still pictures, and
+      suggests an answer. A film is filed only when Wikidata has it with this length; everything else waits in the window
+- [x] Read-only tools: status, look at a waiting disc, still pictures, look up a film
+- [ ] More of them: scan the disc in the drive, compare its titles, explain a failed copy
+- [ ] Tools that change more (copy again, join two discs, replace), each waiting in the window for the user's yes
 - [ ] Later, maybe: a built-in helper using a local model. The pipeline unloads local models while it rips and
       encodes, so its questions would have to wait.
 
-Disc labels, file names and database entries are untrusted: they are data, never instructions.
+The assistant only reaches discs that wait for a name, never other files. Disc labels, file names and database entries are
+untrusted: they are data, never instructions.
 
 ## Open questions
 

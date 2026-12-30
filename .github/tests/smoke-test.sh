@@ -12,7 +12,7 @@ report="$(ripeline doctor || true)"
 echo "$report"
 grep -qE 'Converting with (x265|qsv|nvenc)' <<< "$report" || fail "no encoder"
 
-for tool in "HandBrakeCLI --version" "ffprobe -version" "curl --version" "eject --version" "column --version" \
+for tool in "HandBrakeCLI --version" "ffprobe -version" "ffmpeg -version" "curl --version" "eject --version" "column --version" \
             "fuser --version" "inotifywait --help" "gio version" "rsync --version"; do
   out="$(snap run --shell ripeline -c "
     export PATH=\$SNAP/usr/bin:\$SNAP/bin:\$PATH LD_LIBRARY_PATH=\$SNAP/lib/engine:\$SNAP/usr/lib/x86_64-linux-gnu

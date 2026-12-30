@@ -27,6 +27,9 @@ Settings
   ripeline set upscale on|off      enlarge everything to 4K
   ripeline set encoder auto|NAME
   ripeline set lookup on|off       look up names online (TheDiscDb, Wikidata)
+
+AI assistants
+  ripeline mcp             the command that an assistant starts to help name discs
 """
 import fcntl
 import json
@@ -307,12 +310,18 @@ def overview():
         names = json.loads((STATE / "film-names.json").read_text())
     except (OSError, ValueError):
         names = {}
+    try:
+        suggested = json.loads((STATE / "suggestions.json").read_text())
+    except (OSError, ValueError):
+        suggested = {}
     finished = [{"disc": r[0], "path": r[2], "time": int(r[3])} for r in rows("published.tsv") if len(r) >= 5]
     return {"running": bool(running()), "paused": (STATE / "auto-rip.paused").exists(),
             "scanning": (STATE / "auto-rip.busy").exists() and not copying,
             "key_needed": (STATE / "makemkv-key.needed").exists(), "problem": problem,
             "copying": copying, "waiting": waiting, "converting": converting,
-            "held": [{"disc": d, "why": w, "guesses": names.get(d, {}).get("guesses", [])} for d, w in held.items()], "failed": failed,
+            "held": [{"disc": d, "why": w, "guesses": names.get(d, {}).get("guesses", []),
+                      "suggestion": suggested.get(d)} for d, w in held.items()],
+            "failed": failed,
             "finished": sorted(finished, key=lambda f: -f["time"])[:100]}
 
 
@@ -401,6 +410,8 @@ def main(args):
         return code
     if cmd == "set":
         return change(rest)
+    if cmd == "mcp" and not rest:
+        os.execv(BIN / "ripeline-mcp", ["ripeline-mcp"])
     simple = {"status": status, "doctor": doctor, "start": start, "stop": stop, "run": run}
     if cmd in simple and not rest:
         return simple[cmd]()

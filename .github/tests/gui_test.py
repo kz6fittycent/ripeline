@@ -45,6 +45,7 @@ put(base / "Rips/SINTEL/A1_t00.mkv")
 put(base / "Encoded/TEARS_OF_STEEL/C1_t00.mp4.part")
 put(state / "logs/20261229-190000-C1_t00.log", "Encoding: task 1 of 1, 41.20 % (92.1 fps, avg 90.0 fps, ETA 00h23m10s)\r")
 put(state / "held.json", json.dumps({"DVD_VIDEO": "the disc has no real name", "ELEPHANTS_DREAM": "name taken: Elephants Dream (2006).mp4"}))
+put(state / "suggestions.json", json.dumps({"DVD_VIDEO": {"kind": "tv", "title": "Pioneer One", "season": 1, "first": 3}}))
 put(state / "failed.tsv", "%s\t1798572618\tHandBrakeCLI exit 3\n" % (base / "Rips/COSMOS_LAUNDROMAT/A1.mkv"))
 put(state / "published.tsv", "SPRING\tx\t%s\t1798000000\tkept\nCAMINANDES\tx\t%s\t%d\tkept\n" % (
     base / "Library/Spring (2019).mp4", base / "Library/Caminandes & Co (2013).mp4", time.time()))
@@ -137,6 +138,10 @@ def story():
     d.apply()
     yield lambda: "file RED movie Three Colors - Red (1994)" in calls()
 
+    # What an AI assistant suggested is filled in, and only saved when the user says so
+    assert "Pioneer One, season 1, from episode 3" in w.held.rows[0].get_subtitle()
+    d = gui.NameDialog(w, "DVD_VIDEO", "", suggestion={"kind": "tv", "title": "Pioneer One", "season": 1, "first": 3})
+    assert (d.name.get_text(), d.season.get_value(), d.first.get_value(), d.kind.get_selected()) == ("Pioneer One", 1, 3, 1)
     d = gui.NameDialog(w, "PLANET_S2", "")
     d.present(w)
     d.kind.set_selected(1)

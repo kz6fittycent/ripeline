@@ -49,6 +49,9 @@ If something is missing, RipeLine shows a **Set up** button with the commands to
 |---|---|
 | ![Two discs waiting for a name](docs/screenshots/needs-you.png) | ![Giving a disc its title and year](docs/screenshots/name.png) |
 
+**Use an AI assistant?** It can look at a disc nobody can name and suggest what it is. It's optional:
+[how to set it up](https://github.com/kz6fittycent/ripeline/wiki/AI-Assistants).
+
 **If RipeLine asks for a MakeMKV key:** MakeMKV has a free trial and then needs a key, for DVDs too. See
 [MakeMKV key](https://github.com/kz6fittycent/ripeline/wiki/MakeMKV-Key).
 

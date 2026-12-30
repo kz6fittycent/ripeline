@@ -185,8 +185,8 @@ parts:
       - intel-media-va-driver-non-free
       - libmfx-gen1.2
 
-  # The scripts read lengths, codecs and resolutions with ffprobe.
-  ffprobe:
+  # The scripts read lengths, codecs and resolutions with ffprobe. ffmpeg only takes still pictures.
+  ffmpeg:
     plugin: autotools
     source: https://github.com/FFmpeg/FFmpeg.git
     source-tag: n8.0
@@ -197,12 +197,12 @@ parts:
       - --disable-debug
       - --disable-doc
       - --disable-encoders
-      - --disable-ffmpeg
+      - --enable-encoder=mjpeg
       - --disable-ffplay
       - --disable-network
       - --enable-zlib
     build-packages: [nasm, pkg-config, zlib1g-dev]
-    prime: [usr/bin/ffprobe]
+    prime: [usr/bin/ffmpeg, usr/bin/ffprobe]
 
   # The same scripts the Ansible install uses, kept in one place.
   pipeline:
@@ -229,7 +229,7 @@ parts:
     source: snap/local
     source-type: local
     override-build: |
-      install -Dm755 -t "$CRAFT_PART_INSTALL/bin" ripeline makemkvcon
+      install -Dm755 -t "$CRAFT_PART_INSTALL/bin" ripeline ripeline-mcp makemkvcon
 
   window:
     plugin: nil
