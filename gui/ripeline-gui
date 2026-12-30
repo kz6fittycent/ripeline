@@ -1,0 +1,601 @@
+#!/usr/bin/python3 -I
+"""RipeLine's window. It only shows things and runs the `ripeline` command, so
+whatever it does can also be done in a terminal, and closing it stops nothing."""
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+
+SNAP = os.environ.get("SNAP")
+if SNAP:  # GTK's Python bindings come from the shared GNOME snap
+    sys.path.append(SNAP + "/gnome-platform/usr/lib/python3/dist-packages")
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk
+
+APP_ID = "io.github.kz6fittycent.ripeline"
+COMMAND = os.environ.get("RIPELINE_COMMAND") or (SNAP + "/bin/ripeline" if SNAP else "ripeline")
+SITE = "https://github.com/kz6fittycent/ripeline"
+REFRESH = 2  # seconds
+SMALL_WORDS = {"a", "an", "and", "at", "by", "for", "in", "of", "on", "or", "the", "to", "vs"}
+
+
+# ---------------------------------------------------------------- words
+
+def nice_name(disc):
+    """WALK_THE_LINE_16X9 -> Walk the Line. Only a starting point for the person."""
+    words = re.sub(r"[_\W]+", " ", disc.replace("'", "")).split()
+    words = [w for w in words if not re.fullmatch(r"(?i)\d+x\d+|ws|fs|us|uk|d(isc|vd)?\d+|dsc\d+|dvd|video", w)]
+    return " ".join(w.lower() if i and w.lower() in SMALL_WORDS else w.capitalize()
+                    for i, w in enumerate(words))
+
+
+def plain_reason(why):
+    if why.startswith("name taken: "):
+        return "Your library already has a different video called %s. Give this one another name." % Path(why[12:]).stem
+    if why == "cancelled":
+        return "You stopped it."
+    if why.startswith("HandBrakeCLI exit"):
+        return "The converter stopped with an error (%s)." % why.split()[-1]
+    return why[:1].upper() + why[1:]
+
+
+def time_left(seconds):
+    if seconds is None:
+        return ""
+    minutes = max(1, round(seconds / 60))
+    if minutes < 60:
+        return "about %d min left" % minutes
+    return "about %d h %02d min left" % divmod(minutes, 60)
+
+
+def gigabytes(n):
+    return "%.1f GB" % (n / 1e9)
+
+
+def when(stamp):
+    days = (time.time() - stamp) / 86400
+    if days < 1 and time.localtime(stamp).tm_yday == time.localtime().tm_yday:
+        return time.strftime("Today at %H:%M", time.localtime(stamp))
+    return time.strftime("%d %B %Y", time.localtime(stamp)).lstrip("0")
+
+
+def quality_words(value):
+    return ("Best picture, big files" if value < 17 else "Great picture" if value < 23 else
+            "Good picture, smaller files" if value < 28 else "Small files, visible loss")
+
+
+# ---------------------------------------------------------------- running the command
+
+def run(args, done):
+    """Run `ripeline ARGS` without freezing the window; then done(ok, output, error)."""
+    try:
+        p = Gio.Subprocess.new([COMMAND, *args],
+                               Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE)
+    except GLib.Error as e:
+        GLib.idle_add(lambda: done(False, "", e.message) and False)
+        return
+
+    def finished(proc, result):
+        try:
+            _, out, err = proc.communicate_utf8_finish(result)
+        except GLib.Error as e:
+            return done(False, "", e.message)
+        done(proc.get_successful(), out or "", err or "")
+
+    p.communicate_utf8_async(None, None, finished)
+
+
+def ask(args, done):
+    """Like run(), for commands that answer in JSON: done(data or None, error)."""
+    def finished(ok, out, err):
+        try:
+            done(json.loads(out), "")
+        except ValueError:
+            done(None, err.strip() or out.strip() or "RipeLine did not answer.")
+    run(args, finished)
+
+
+# ---------------------------------------------------------------- pieces
+
+def text(s):
+    return GLib.markup_escape_text(s)
+
+
+def button(label, action, *classes):
+    b = Gtk.Button(label=label, valign=Gtk.Align.CENTER)
+    for c in classes:
+        b.add_css_class(c)
+    b.connect("clicked", lambda _b: action())
+    return b
+
+
+class Section(Adw.PreferencesGroup):
+    """A titled list that is rebuilt only when what it shows changes."""
+
+    def __init__(self, title, description=""):
+        super().__init__(title=title, description=description, visible=False)
+        self.rows, self.shown = [], None
+
+    def show(self, items, make):
+        self.set_visible(bool(items))
+        if items == self.shown:
+            return
+        self.shown = items
+        for r in self.rows:
+            self.remove(r)
+        self.rows = [make(i) for i in items]
+        for r in self.rows:
+            self.add(r)
+
+
+class Progress(Adw.PreferencesRow):
+    def __init__(self, title):
+        super().__init__(activatable=False, title=text(title))
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8,
+                      margin_top=14, margin_bottom=14, margin_start=14, margin_end=14)
+        name = Gtk.Label(label=title, xalign=0, wrap=True)
+        name.add_css_class("heading")
+        self.bar = Gtk.ProgressBar()
+        self.bar.update_property([Gtk.AccessibleProperty.LABEL], [title])
+        self.detail = Gtk.Label(xalign=0, wrap=True)
+        self.detail.add_css_class("dim-label")
+        for w in (name, self.bar, self.detail):
+            box.append(w)
+        self.set_child(box)
+
+    def update(self, fraction, detail):
+        if fraction is None:
+            self.bar.pulse()
+        else:
+            self.bar.set_fraction(min(1, max(0, fraction)))
+        self.detail.set_label(detail)
+
+
+def page(*children, fit=False):
+    """Scrolling content that stays readable on a wide window. `fit` is as tall as its content, for dialogs."""
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=24,
+                  margin_top=24, margin_bottom=24, margin_start=12, margin_end=12)
+    for c in children:
+        box.append(c)
+    return Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True, propagate_natural_height=fit,
+                              child=Adw.Clamp(maximum_size=640, child=box))
+
+
+# ---------------------------------------------------------------- dialogs
+
+class NameDialog(Adw.Dialog):
+    """Say what a disc is."""
+
+    def __init__(self, window, disc, why):
+        super().__init__(title="Name this disc", content_width=480)
+        self.window, self.disc = window, disc
+        bar = Adw.HeaderBar(show_start_title_buttons=False, show_end_title_buttons=False)
+        bar.pack_start(button("Cancel", self.close))
+        self.save = button("Save", self.apply, "suggested-action")
+        bar.pack_end(self.save)
+
+        about = Adw.PreferencesGroup(title=text(disc), description=text(why))
+        kind = Adw.PreferencesGroup()
+        self.kind = Adw.ComboRow(title="This is a", model=Gtk.StringList.new(["Film", "TV show"]))
+        kind.add(self.kind)
+        self.name = Adw.EntryRow(title="Title", text=nice_name(disc), activates_default=True)
+        kind.add(self.name)
+        self.year = Adw.EntryRow(title="Year", input_purpose=Gtk.InputPurpose.DIGITS, activates_default=True)
+        kind.add(self.year)
+        self.season = Adw.SpinRow.new_with_range(0, 99, 1)
+        self.season.set_title("Season")
+        self.season.set_value(1)
+        kind.add(self.season)
+        self.first = Adw.SpinRow.new_with_range(1, 999, 1)
+        self.first.set_title("First episode on this disc")
+        kind.add(self.first)
+
+        view = Adw.ToolbarView(content=page(about, kind, fit=True))
+        view.add_top_bar(bar)
+        self.set_child(view)
+        self.set_default_widget(self.save)
+        for widget, signal in ((self.kind, "notify::selected"), (self.name, "changed"), (self.year, "changed")):
+            widget.connect(signal, self.check)
+        self.check()
+
+    def check(self, *_args):
+        tv = self.kind.get_selected() == 1
+        self.name.set_title("Name of the show" if tv else "Title")
+        self.year.set_visible(not tv)
+        self.season.set_visible(tv)
+        self.first.set_visible(tv)
+        name = self.name.get_text().strip()
+        year_ok = tv or re.fullmatch(r"(18|19|20)\d\d", self.year.get_text().strip())
+        self.save.set_sensitive(bool(name and "/" not in name and not name.startswith("-") and year_ok))
+
+    def apply(self):
+        name = self.name.get_text().strip()
+        if self.kind.get_selected() == 1:
+            args = ["tv", name, str(int(self.season.get_value())), str(int(self.first.get_value()))]
+        else:
+            args = ["movie", "%s (%s)" % (name, self.year.get_text().strip())]
+        self.window.do(["file", self.disc, *args], "Saved. It goes to your library now.")
+        self.close()
+
+
+class SetupDialog(Adw.Dialog):
+    """What RipeLine needs, with the commands that fix it."""
+
+    def __init__(self, window):
+        super().__init__(title="Setup check", content_width=560, content_height=520)
+        self.window = window
+        self.group = Adw.PreferencesGroup()
+        self.rows = []
+        bar = Adw.HeaderBar()
+        bar.pack_start(button("Check again", self.refresh))
+        self.commands = []
+        self.copy_all = button("Copy all", lambda: self.copy(" && ".join(self.commands)), "suggested-action")
+        bar.pack_end(self.copy_all)
+        self.copy_all.set_visible(False)
+        view = Adw.ToolbarView(content=page(self.group))
+        view.add_top_bar(bar)
+        self.set_child(view)
+        self.refresh()
+
+    def refresh(self):
+        self.group.set_description("Checking…")
+        ask(["doctor", "--json"], self.show)
+
+    def show(self, found, error):
+        for r in self.rows:
+            self.group.remove(r)
+        self.rows = []
+        if found is None:
+            self.group.set_description(text(error))
+            return
+        missing = [c for c in found if not c["ok"]]
+        self.commands = [c["command"] for c in missing if c["command"]]
+        self.copy_all.set_visible(len(self.commands) > 1)
+        self.group.set_description(
+            "Everything is ready. Put in a disc." if not missing else
+            "Snaps can't give themselves these permissions. Copy the commands, paste them into the Terminal app "
+            "and press Enter. Then come back and check again.")
+        for c in missing + [c for c in found if c["ok"]]:
+            row = Adw.ActionRow(title=text(c["text"]))
+            if c["ok"]:
+                row.add_suffix(Gtk.Image(icon_name="object-select-symbolic", tooltip_text="Ready"))
+            else:
+                row.add_prefix(Gtk.Image(icon_name="dialog-warning-symbolic", tooltip_text="Needs fixing"))
+                row.set_subtitle(text("\n".join(filter(None, (c["fix"], c["command"])))))
+                if c["command"]:
+                    row.add_suffix(button("Copy", lambda command=c["command"]: self.copy(command)))
+            self.group.add(row)
+            self.rows.append(row)
+        self.window.set_missing(missing)
+
+    def copy(self, command):
+        self.get_clipboard().set(command)
+        self.window.toast("Copied. Paste it into the Terminal app.")
+
+
+class SettingsDialog(Adw.PreferencesDialog):
+    def __init__(self, window, values):
+        super().__init__(title="Settings")
+        self.window, self.values = window, values
+        self.pending = 0
+        p = Adw.PreferencesPage()
+        self.add(p)
+
+        files = Adw.PreferencesGroup(title="Library")
+        self.folder = Adw.ActionRow(title="Folder", subtitle=text(values["library"]))
+        self.folder.add_suffix(button("Choose…", self.choose))
+        files.add(self.folder)
+        p.add(files)
+
+        video = Adw.PreferencesGroup(title="Video", description="These count from the next disc on.")
+        self.quality = Adw.SpinRow.new_with_range(10, 35, 1)
+        self.quality.set_title("Quality")
+        self.quality.set_value(values["quality"])
+        self.quality.set_subtitle(quality_words(values["quality"]))
+        self.quality.connect("notify::value", self.quality_changed)
+        video.add(self.quality)
+        upscale = Adw.SwitchRow(title="Enlarge to 4K", subtitle="Slower and bigger. It can't add detail the disc doesn't have.",
+                                active=values["upscale"])
+        upscale.connect("notify::active", lambda r, _p: self.save("upscale", "on" if r.get_active() else "off"))
+        video.add(upscale)
+        names = ["auto", *values["encoders"]]
+        encoder = Adw.ComboRow(title="Converter", model=Gtk.StringList.new([self.encoder_words(n) for n in names]))
+        encoder.set_selected(names.index(values["encoder"]) if values["encoder"] in names else 0)
+        encoder.connect("notify::selected", lambda r, _p: self.save("encoder", names[r.get_selected()]))
+        video.add(encoder)
+        p.add(video)
+
+        mkv = Adw.PreferencesGroup(title="MakeMKV", description="Blu-rays need a key once MakeMKV's trial ends. "
+                                                                "DVDs work without one.")
+        self.key = Adw.PasswordEntryRow(title="Key", show_apply_button=True)
+        self.key.connect("apply", self.save_key)
+        mkv.add(self.key)
+        p.add(mkv)
+
+    @staticmethod
+    def encoder_words(name):
+        if name == "auto":
+            return "Automatic"
+        maker = {"nvenc": "NVIDIA graphics card", "qsv": "Intel graphics", "x265": "Processor (slow)"}
+        return maker.get(name.split("_")[0], name) + (", 10-bit" if name.endswith("10bit") else "")
+
+    def result(self, ok, _out, err):
+        self.add_toast(Adw.Toast(title="Saved" if ok else text(err.strip().split("\n")[0] or "That didn't work."),
+                                 timeout=2 if ok else 6))
+
+    def save(self, key, value, then=None):
+        def done(ok, out, err):
+            self.result(ok, out, err)
+            if ok and then:
+                then()
+        run(["set", key, value], done)
+
+    def quality_changed(self, row, _param):
+        value = int(row.get_value())
+        row.set_subtitle(quality_words(value))
+        if self.pending:
+            GLib.source_remove(self.pending)
+
+        def settle():
+            self.pending = 0
+            self.save("quality", str(value))
+            return False
+        self.pending = GLib.timeout_add(700, settle)
+
+    def choose(self):
+        def chosen(dialog, result):
+            try:
+                path = dialog.select_folder_finish(result).get_path()
+            except GLib.Error:
+                return  # cancelled
+            self.save("library", path, lambda: self.folder.set_subtitle(text(path)))
+        Gtk.FileDialog(title="Library folder").select_folder(self.window, None, chosen)
+
+    def save_key(self, row):
+        run(["key", row.get_text().strip()], self.result)
+        row.set_text("")
+
+
+# ---------------------------------------------------------------- the window
+
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="RipeLine", default_width=760, default_height=640,
+                         width_request=360, height_request=400)
+        self.asking, self.changing = False, False
+        self.progress = {}
+
+        # Now
+        self.error = Adw.Banner(title="")
+        self.setup = Adw.Banner(title="RipeLine needs a few permissions first", button_label="Set up")
+        self.setup.connect("button-clicked", lambda _b: SetupDialog(self).present(self))
+        watch = Adw.PreferencesGroup()
+        self.watch = Adw.SwitchRow(title="Copy discs automatically",
+                                   subtitle="Put in a disc and RipeLine does the rest, even with this window closed.")
+        self.watch.connect("notify::active", self.watch_changed)
+        watch.add(self.watch)
+        self.idle = Adw.StatusPage(icon_name=APP_ID, vexpand=True)
+        self.work = Adw.PreferencesGroup(title="Working on", visible=False)
+        self.waiting = Section("Up next")
+        now = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        now.append(self.error)
+        now.append(self.setup)
+        now.append(page(watch, self.idle, self.work, self.waiting))
+
+        # Needs you
+        self.held = Section("What are these discs?", "RipeLine wasn't sure, so it didn't guess.")
+        self.failed = Section("Didn't convert")
+        self.failed.set_header_suffix(button("Try again", lambda: self.do(["retry"], "Trying again.")))
+        self.calm = Adw.StatusPage(icon_name="object-select-symbolic", title="Nothing needs you",
+                                   description="Discs that RipeLine isn't sure about wait here.", vexpand=True)
+        needs = page(self.calm, self.held, self.failed)
+
+        # Finished
+        self.finished = Section("In your library")
+        self.empty = Adw.StatusPage(icon_name="folder-videos-symbolic", title="No films yet",
+                                    description="Finished discs show up here.", vexpand=True)
+        done = page(self.empty, self.finished)
+
+        self.stack = Adw.ViewStack()
+        self.stack.add_titled_with_icon(now, "now", "Now", "media-optical-symbolic")
+        self.needs = self.stack.add_titled_with_icon(needs, "needs", "Needs you", "dialog-question-symbolic")
+        self.stack.add_titled_with_icon(done, "finished", "Finished", "folder-videos-symbolic")
+
+        menu = Gio.Menu()
+        menu.append("Settings", "app.settings")
+        menu.append("Setup check", "app.setup")
+        menu.append("Help", "app.help")
+        menu.append("About RipeLine", "app.about")
+        bar = Adw.HeaderBar(title_widget=Adw.ViewSwitcher(stack=self.stack, policy=Adw.ViewSwitcherPolicy.WIDE))
+        bar.pack_end(Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu, primary=True,
+                                    tooltip_text="Main menu"))
+        bottom = Adw.ViewSwitcherBar(stack=self.stack)
+        view = Adw.ToolbarView()
+        view.add_top_bar(bar)
+        view.add_bottom_bar(bottom)
+        self.toasts = Adw.ToastOverlay(child=self.stack)
+        view.set_content(self.toasts)
+        self.set_content(view)
+
+        narrow = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 560sp"))
+        narrow.add_setter(bar, "title-widget", Adw.WindowTitle(title="RipeLine"))
+        narrow.add_setter(bottom, "reveal", True)
+        self.add_breakpoint(narrow)
+
+        self.refresh()
+        self.timer = GLib.timeout_add_seconds(REFRESH, self.refresh)
+        self.connect("close-request", self.closed)
+        ask(["doctor", "--json"], lambda found, _e: self.set_missing([c for c in found or [] if not c["ok"]]))
+
+    def closed(self, _window):
+        GLib.source_remove(self.timer)
+        return False
+
+    def toast(self, message):
+        self.toasts.add_toast(Adw.Toast(title=text(message)))
+
+    def set_missing(self, missing):
+        self.setup.set_revealed(bool(missing))
+
+    def do(self, args, message):
+        def done(ok, out, err):
+            last = (err.strip() or out.strip() or "That didn't work.").split("\n")[-1]
+            self.toast(message if ok else last)
+            self.refresh()
+        run(args, done)
+
+    def refresh(self):
+        if not self.asking:
+            self.asking = True
+            ask(["status", "--json"], self.show)
+        return True
+
+    def watch_changed(self, row, _param):
+        if self.changing:
+            return
+        on = row.get_active()
+        row.set_sensitive(False)
+
+        def done(ok, _out, err):
+            row.set_sensitive(True)
+            if not ok:
+                self.toast(err.strip().split("\n")[-1] or "That didn't work.")
+            self.refresh()
+
+        # `ripeline pause` keeps new discs alone even while it runs, so clear it as well.
+        if on:
+            run(["start"], lambda ok, out, err: run(["resume"], done) if ok else done(ok, out, err))
+        else:
+            run(["stop"], done)
+
+    def show(self, s, error):
+        self.asking = False
+        self.error.set_title(text(error[:200]))
+        self.error.set_revealed(s is None)
+        if s is None:
+            return
+        on = s["running"] and not s["paused"]
+        if self.watch.get_sensitive() and self.watch.get_active() != on:
+            self.changing = True
+            self.watch.set_active(on)
+            self.changing = False
+
+        # Copying and converting: keep the rows, so the bars move smoothly.
+        jobs = {}
+        for c in s["copying"]:
+            part = c["bytes"] / c["total"] if c["total"] else None
+            jobs["copy", c["disc"]] = ("Copying " + (nice_name(c["disc"]) or c["disc"]), part,
+                                       gigabytes(c["bytes"]) + (" of " + gigabytes(c["total"]) if c["total"] else " so far"))
+        for c in s["converting"]:
+            percent = c["percent"]
+            detail = "Starting…" if percent is None else ", ".join(
+                filter(None, ("%.0f%%" % percent, time_left(c["seconds_left"]))))
+            jobs["convert", c["disc"]] = ("Converting " + (nice_name(c["disc"]) or c["disc"]),
+                                          None if percent is None else percent / 100, detail)
+        for key in [k for k in self.progress if k not in jobs]:
+            self.work.remove(self.progress.pop(key))
+        for key, (title, part, detail) in jobs.items():
+            if key not in self.progress:
+                self.progress[key] = Progress(title)
+                self.work.add(self.progress[key])
+            self.progress[key].update(part, detail)
+        self.work.set_visible(bool(jobs))
+        self.waiting.show(s["waiting"], lambda d: Adw.ActionRow(title=text(nice_name(d) or d), subtitle="Waiting to be converted"))
+
+        self.idle.set_visible(not jobs and not s["waiting"])
+        if s["scanning"] and s["running"]:
+            self.idle.set_title("Reading the disc")
+            self.idle.set_description("This takes a minute or two.")
+        elif on:
+            self.idle.set_title("Put in a disc")
+            self.idle.set_description("RipeLine copies it, converts it and adds it to your library.")
+        else:
+            self.idle.set_title("RipeLine is off")
+            self.idle.set_description("Turn it on above, then put in a disc.")
+
+        # Needs you
+        self.needs.set_badge_number(len(s["held"]) + len(s["failed"]))
+        self.needs.set_needs_attention(bool(s["held"] or s["failed"]))
+        self.calm.set_visible(not s["held"] and not s["failed"])
+        self.held.show(s["held"], self.held_row)
+        self.failed.show(s["failed"], lambda f: Adw.ActionRow(title=text(nice_name(f["disc"]) or f["disc"]), subtitle=text(plain_reason(f["why"]))))
+
+        self.empty.set_visible(not s["finished"])
+        self.finished.show(s["finished"], self.finished_row)
+
+    def held_row(self, h):
+        row = Adw.ActionRow(title=text(h["disc"]), subtitle=text(plain_reason(h["why"])))
+        row.add_suffix(button("Name it…", lambda: NameDialog(self, h["disc"], h["why"]).present(self), "suggested-action"))
+        return row
+
+    def finished_row(self, f):
+        row = Adw.ActionRow(title=text(Path(f["path"]).stem), subtitle=when(f["time"]))
+        play = Gtk.Button(icon_name="media-playback-start-symbolic", tooltip_text="Play", valign=Gtk.Align.CENTER)
+        play.add_css_class("flat")
+        play.connect("clicked", lambda _b: self.play(f["path"]))
+        row.add_suffix(play)
+        return row
+
+    def play(self, path):
+        def done(launcher, result):
+            try:
+                launcher.launch_finish(result)
+            except GLib.Error as e:
+                if not e.matches(Gtk.dialog_error_quark(), Gtk.DialogError.DISMISSED):
+                    self.toast("Couldn't open it: " + e.message)
+        if not os.path.exists(path):
+            self.toast("That file has been moved or renamed.")
+            return
+        Gtk.FileLauncher.new(Gio.File.new_for_path(path)).launch(self, None, done)
+
+
+class App(Adw.Application):
+    def __init__(self):
+        # Owning a D-Bus name needs a store permission in a snap, so don't ask for one.
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.NON_UNIQUE)
+        GLib.set_prgname(APP_ID)
+        for name, action, keys in (("settings", self.settings, ["<Control>comma"]), ("setup", self.setup, []),
+                                   ("help", self.help, ["F1"]), ("about", self.about, []),
+                                   ("quit", self.quit, ["<Control>q"])):
+            a = Gio.SimpleAction.new(name, None)
+            a.connect("activate", lambda _a, _p, run_it=action: run_it())
+            self.add_action(a)
+            self.set_accels_for_action("app." + name, keys)
+
+    def do_activate(self):
+        icons = os.environ.get("RIPELINE_ICONS") or (SNAP or "") + "/share/icons"
+        Gtk.IconTheme.get_for_display(Gdk.Display.get_default()).add_search_path(icons)
+        Gtk.Window.set_default_icon_name(APP_ID)
+        self.window = self.props.active_window or Window(self)
+        self.window.present()
+
+    def settings(self):
+        def show(values, error):
+            if values is None:
+                self.window.toast(error)
+            else:
+                SettingsDialog(self.window, values).present(self.window)
+        ask(["set", "--json"], show)
+
+    def setup(self):
+        SetupDialog(self.window).present(self.window)
+
+    def help(self):
+        Gtk.UriLauncher.new(SITE + "#readme").launch(self.window, None, None)
+
+    def about(self):
+        Adw.AboutDialog(application_name="RipeLine", application_icon=APP_ID, developer_name="kz6fittycent",
+                        version=os.environ.get("SNAP_VERSION", ""), website=SITE, issue_url=SITE + "/issues",
+                        license_type=Gtk.License.GPL_3_0,
+                        comments="Put in a disc, watch the movie.\n\nRipeLine is not affiliated with MakeMKV, HandBrake or Plex.",
+                        ).present(self.window)
+
+
+if __name__ == "__main__":
+    sys.exit(App().run(sys.argv))

@@ -32,7 +32,7 @@ the drive and walk away: it finds the movie, copies it, converts it, names it, a
 
 **Today:** on Debian 13, follow [`ansible/README.md`](ansible/README.md).
 
-**Soon:** `sudo snap install ripeline`. The first snap is being tested. It runs from the terminal and needs
+**Soon:** `sudo snap install ripeline`. The first snap is being tested. It has a simple window and a terminal command, and needs
 [a small change to the MakeMKV snap](https://github.com/diddlesnaps/makemkv/pull/44) before it can work for everyone.
 
 RipeLine uses [MakeMKV](https://www.makemkv.com/) to read discs. It isn't part of RipeLine and has its own license:

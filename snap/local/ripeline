@@ -211,64 +211,130 @@ def connected(plug):
     return subprocess.run(["snapctl", "is-connected", plug], capture_output=True).returncode == 0
 
 
-def doctor():
+def checks():
+    """What RipeLine needs, whether it has it, and how to fix it."""
     s, encoder = prepare()
-    ok = True
+    out = []
 
-    def line(good, text, fix=""):
-        nonlocal ok
-        ok = ok and good
-        print(("  ok    " if good else "  FIX   ") + text)
-        if fix and not good:
-            print("        " + fix)
+    def line(good, text, fix="", command=""):
+        out.append({"ok": bool(good), "text": text, "fix": fix, "command": command})
 
-    line(connected("makemkv-cli"), "MakeMKV", "sudo snap install makemkv && sudo snap connect ripeline:makemkv-cli makemkv:makemkv-cli")
-    line(connected("optical-drive"), "Reading discs", "sudo snap connect ripeline:optical-drive")
-    line(connected("optical-write"), "Controlling the drive", "sudo snap connect ripeline:optical-write")
-    line(connected("hardware-observe"), "Finding the drive", "sudo snap connect ripeline:hardware-observe")
+    line(connected("makemkv-cli"), "MakeMKV", "MakeMKV is a separate app. Install it and connect it.",
+         "sudo snap install makemkv && sudo snap connect ripeline:makemkv-cli makemkv:makemkv-cli")
+    line(connected("optical-drive"), "Reading discs", command="sudo snap connect ripeline:optical-drive")
+    line(connected("optical-write"), "Controlling the drive", command="sudo snap connect ripeline:optical-write")
+    line(connected("hardware-observe"), "Finding the drive", command="sudo snap connect ripeline:hardware-observe")
     drives = sorted(Path("/dev").glob("sr[0-9]*"))
     line(bool(drives), "Drive: " + (", ".join(map(str, drives)) or "none found"), "Connect a DVD or Blu-ray drive.")
     library = Path(s["library"])
     line(library.is_dir() and os.access(library, os.W_OK), "Library: %s" % library,
-         "Can't write there. For a folder under /media or /mnt: sudo snap connect ripeline:removable-media")
-    print("  ok    Converting with %s%s" % (encoder, " (on the processor, so it is slow)" if encoder.startswith("x26") else ""))
+         "RipeLine can't write there. A folder under /media or /mnt needs this:",
+         "sudo snap connect ripeline:removable-media")
+    slow = " (on the processor, so it is slow)" if encoder.startswith("x26") else ""
+    line(True, "Converting with %s%s" % (encoder, slow))
+    return out
+
+
+def doctor(as_json=False):
+    found = checks()
+    ok = all(c["ok"] for c in found)
+    if as_json:
+        print(json.dumps(found))
+        return 0
+    for c in found:
+        print(("  ok    " if c["ok"] else "  FIX   ") + c["text"])
+        if not c["ok"]:
+            for hint in filter(None, (c["fix"], c["command"])):
+                print("        " + hint)
     print("\nEverything is ready." if ok else "\nRun the commands under FIX, then: ripeline doctor")
     return 0 if ok else 1
 
 
-def status():
-    print("RipeLine is %s." % ("watching the drive" if running() else "not running. Start it with: ripeline start"))
-    if (STATE / "auto-rip.paused").exists():
-        print("New discs are left alone until: ripeline resume")
-    rips = BASE / "Rips"
+def rows(name):
+    try:
+        return [l.split("\t") for l in (STATE / name).read_text().splitlines() if l]
+    except OSError:
+        return []
+
+
+def encode_progress(part):
+    """Percent and time left, from the newest HandBrake log for this file."""
+    stem = part.name.removesuffix(".part").removesuffix(".mp4")
+    logs = [l for l in (STATE / "logs").glob("*.log") if re.fullmatch(r"\d{8}-\d{6}-" + re.escape(stem), l.stem)]
+    if not logs:
+        return None, None
+    with max(logs, key=lambda l: l.name).open("rb") as f:
+        f.seek(max(0, f.seek(0, 2) - 4096))
+        tail = f.read().decode(errors="replace")
+    percent = re.findall(r"task \d+ of \d+, +([\d.]+) %", tail)
+    left = re.findall(r"ETA (\d+)h(\d+)m(\d+)s", tail)
+    return (float(percent[-1]) if percent else None,
+            sum(int(n) * m for n, m in zip(left[-1], (3600, 60, 1))) if left else None)
+
+
+def overview():
+    """Everything the status command and the window show."""
+    copying, rips = [], BASE / "Rips"
     for m in sorted(rips.glob("*/.ripping")):
-        size = sum(f.stat().st_size for f in m.parent.glob("*.mkv")) / 1e9
-        print("Copying %s: %.1f GB so far" % (m.parent.name, size))
+        try:
+            total = json.loads(m.read_text())["bytes"]
+        except (OSError, ValueError, KeyError, TypeError):
+            total = 0
+        copying.append({"disc": m.parent.name, "total": total,
+                        "bytes": sum(f.stat().st_size for f in m.parent.glob("*.mkv"))})
+    converting = []
     for p in sorted((BASE / "Encoded").rglob("*.part")):
-        print("Converting %s" % p.parent.name)
+        percent, left = encode_progress(p)
+        converting.append({"disc": p.parent.name, "percent": percent, "seconds_left": left})
+    failed = [{"disc": Path(r[0]).parent.name, "why": r[-1]} for r in rows("failed.tsv")]
+    handled = {r[0] for r in rows("done.tsv") + rows("failed.tsv")}
+    busy = {c["disc"] for c in copying + converting}
+    waiting = sorted({f.parent.name for f in rips.glob("*/*.mkv") if str(f) not in handled} - busy)
     try:
         held = json.loads((STATE / "held.json").read_text())
     except (OSError, ValueError):
         held = {}
-    if held:
+    finished = [{"disc": r[0], "path": r[2], "time": int(r[3])} for r in rows("published.tsv") if len(r) >= 5]
+    return {"running": bool(running()), "paused": (STATE / "auto-rip.paused").exists(),
+            "scanning": (STATE / "auto-rip.busy").exists() and not copying,
+            "copying": copying, "waiting": waiting, "converting": converting,
+            "held": [{"disc": d, "why": w} for d, w in held.items()], "failed": failed,
+            "finished": sorted(finished, key=lambda f: -f["time"])[:100]}
+
+
+def status(as_json=False):
+    o = overview()
+    if as_json:
+        print(json.dumps(o))
+        return 0
+    print("RipeLine is %s." % ("watching the drive" if o["running"] else "not running. Start it with: ripeline start"))
+    if o["paused"]:
+        print("New discs are left alone until: ripeline resume")
+    for c in o["copying"]:
+        print("Copying %s: %.1f GB so far" % (c["disc"], c["bytes"] / 1e9))
+    for c in o["converting"]:
+        print("Converting %s%s" % (c["disc"], "" if c["percent"] is None else ": %.0f%%" % c["percent"]))
+    for disc in o["waiting"]:
+        print("Waiting to be converted: %s" % disc)
+    if o["held"]:
         print("\nNeeds you:")
-        for disc, why in held.items():
-            print("  %s: %s" % (disc, why))
+        for h in o["held"]:
+            print("  %s: %s" % (h["disc"], h["why"]))
         print("  Name one with: ripeline file DISC movie \"Title (Year)\"")
-    try:
-        failed = [l.split("\t") for l in (STATE / "failed.tsv").read_text().splitlines() if l]
-    except OSError:
-        failed = []
-    if failed:
+    if o["failed"]:
         print("\nFailed:")
-        for f in failed:
-            print("  %s: %s" % (Path(f[0]).parent.name, f[-1]))
+        for f in o["failed"]:
+            print("  %s: %s" % (f["disc"], f["why"]))
         print("  Try again with: ripeline retry")
     return 0
 
 
 def change(args):
     s = settings()
+    if args == ["--json"]:
+        have = usable_encoders()
+        print(json.dumps({**s, "encoders": [e for e in ENCODERS if e in have]}))
+        return 0
     if not args:
         for k, v in s.items():
             print("%-8s %s" % (k, {True: "on", False: "off"}.get(v, v) if isinstance(v, bool) else v))
@@ -315,6 +381,8 @@ def main(args):
     simple = {"status": status, "doctor": doctor, "start": start, "stop": stop, "run": run}
     if cmd in simple and not rest:
         return simple[cmd]()
+    if cmd in ("status", "doctor") and rest == ["--json"]:
+        return simple[cmd](as_json=True)
     if cmd == "--version":
         print("ripeline", os.environ.get("SNAP_VERSION", ""))
         return 0

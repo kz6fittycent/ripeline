@@ -3,7 +3,7 @@
 **Put in a disc, get a movie in Plex.**
 
 How RipeLine gets from a set of scripts to an app anyone can install as a snap. Nothing below is built yet unless
-it says so. The scripts in [`ansible/`](ansible/) keep working while this happens.
+it says so or is ticked. The scripts in [`ansible/`](ansible/) keep working while this happens.
 
 ## Who it's for
 
@@ -58,7 +58,8 @@ Done first because the snap design depends on it. See [Snap](#snap).
 
 ### 2. GUI
 
-PySide6. Ripping runs in a background service, so closing the window stops nothing.
+GTK 4 and libadwaita, in Python like the engine. Ubuntu's shared GNOME snap already has all of it, so the window adds
+almost nothing to the download. Ripping runs in the background, so closing the window stops nothing.
 
 | Screen | What it does |
 |---|---|
@@ -68,8 +69,9 @@ PySide6. Ripping runs in a background service, so closing the window stops nothi
 | **Library** | What has been filed; rename, replace, undo |
 | **Settings** | Library folder, quality, Plex sign-in, MakeMKV key; a wizard sets these on first run |
 
-- [ ] First version: Now, Needs you, Disc editor, first-run wizard
-- [ ] Library and undo
+- [x] First version: Now, Needs you, Finished, Settings, setup check ([`gui/`](gui/))
+- [ ] Disc editor and first-run wizard
+- [ ] Rename and undo in the library
 - [ ] Readable errors: "This disc has a damaged spot", with *Try again* and *Attempt recovery*
 
 **Done when** someone who has never opened a terminal can rip a normal disc, and fix an odd one.

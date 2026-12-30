@@ -8,8 +8,8 @@ description: |
   screen in the house. Put in a disc and walk away: it finds the movie or the
   episodes, copies them, converts them, names them and ejects the disc.
 
-  This is an early version, used from the terminal. The app with windows and
-  buttons is still being made.
+  This is an early version. The window shows progress, asks about discs it isn't
+  sure of and has the settings. A disc editor comes later.
 
   - Picks the main film, or every episode on a TV disc.
   - Converts to H.265 on an Intel or NVIDIA graphics card, or on the processor.
@@ -68,6 +68,20 @@ apps:
       - makemkv-cli
       - network
       # CUDA listens on a private local socket; without this, NVIDIA cards can't encode.
+      - network-bind
+      - opengl
+      - optical-drive
+      - optical-write
+      - removable-media
+  gui:
+    command: bin/ripeline-gui
+    extensions: [gnome]
+    # It starts the same watcher as the command, so it needs the same plugs.
+    plugs:
+      - hardware-observe
+      - home
+      - makemkv-cli
+      - network
       - network-bind
       - opengl
       - optical-drive
@@ -207,3 +221,14 @@ parts:
     source-type: local
     override-build: |
       install -Dm755 -t "$CRAFT_PART_INSTALL/bin" ripeline makemkvcon
+
+  window:
+    plugin: nil
+    source: gui
+    source-type: local
+    override-build: |
+      install -Dm755 -t "$CRAFT_PART_INSTALL/bin" ripeline-gui
+      for size in 48 64 128 256 512; do
+        install -Dm644 "$CRAFT_PROJECT_DIR/assets/icon/ripeline-$size.png" \
+          "$CRAFT_PART_INSTALL/share/icons/hicolor/${size}x$size/apps/io.github.kz6fittycent.ripeline.png"
+      done

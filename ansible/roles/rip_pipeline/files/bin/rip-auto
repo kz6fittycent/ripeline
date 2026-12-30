@@ -31,7 +31,7 @@ resumes it once nothing is left to rip or encode.
 Auto-ripping also stands aside while the MakeMKV app is open. A rip cut off by a
 shutdown or power cut is trashed at the next start and ripped again.
 """
-import contextlib, csv, os, re, shutil, signal, subprocess, sys, time, urllib.parse, urllib.request
+import contextlib, csv, json, os, re, shutil, signal, subprocess, sys, time, urllib.parse, urllib.request
 from pathlib import Path
 
 
@@ -300,7 +300,7 @@ def rip(label):
     out = RIPS / name
     out.mkdir(parents=True)
     marker = out / ".ripping"
-    marker.touch()
+    marker.write_text(json.dumps({"bytes": sum(t.get("bytes") or 0 for t in picks)}))  # for progress
     notify("💿 Ripping %s as %s: %s" % (name, kind.upper(), note))
     log("ripping %s (%s): titles %s" % (name, kind, [t["id"] for t in picks]))
     t0, bad = time.time(), []

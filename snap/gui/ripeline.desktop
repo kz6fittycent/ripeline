@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=RipeLine
+GenericName=Disc ripper
+Comment=Put in a DVD or Blu-ray, watch the movie
+Exec=ripeline.gui
+Icon=${SNAP}/meta/gui/icon.png
+Terminal=false
+Categories=AudioVideo;Video;GTK;
+Keywords=DVD;Blu-ray;rip;MakeMKV;HandBrake;Plex;
+StartupWMClass=io.github.kz6fittycent.ripeline

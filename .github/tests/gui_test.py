@@ -1,0 +1,181 @@
+"""Opens every screen of the window with invented discs, checks what it shows and
+which commands it runs, and saves a picture of each one.
+
+  xvfb-run dbus-run-session python3 .github/tests/gui_test.py [PICTURES_FOLDER]
+"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+import traceback
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+pictures = Path(sys.argv[1]) if len(sys.argv) > 1 else None
+tmp = Path(tempfile.mkdtemp())
+snap, home, common = tmp / "snap", tmp / "home", tmp / "common"
+state, base = common / ".local/state/rip-encode", home / "Videos/RipeLine"
+
+
+def put(path, content="", mode=0o644):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content)
+    path.chmod(mode)
+
+
+shutil.copytree(ROOT / "assets/icon", snap / "share/icons/hicolor/256x256/apps",
+                ignore=lambda _d, names: [n for n in names if n != "ripeline-256.png"])
+icons = snap / "share/icons/hicolor/256x256/apps"
+(icons / "ripeline-256.png").rename(icons / "io.github.kz6fittycent.ripeline.png")
+put(snap / "share/preset.json", (ROOT / "ansible/roles/rip_pipeline/files/4K Butter.json").read_text())
+put(snap / "bin/HandBrakeCLI", "#!/bin/sh\nprintf '   x265_10bit\\n   nvenc_h265_10bit\\n'\n", 0o755)
+# Writes down what it was asked, then lets the real command answer the questions.
+put(tmp / "ripeline", '#!/bin/sh\necho "$@" >> "%s/calls"\ncase "$*" in *--json) exec "%s" "$@";; esac\n'
+    % (tmp, ROOT / "snap/local/ripeline"), 0o755)
+
+put(base / "Rips/BIG_BUCK_BUNNY/.ripping", '{"bytes": 6400000000}')
+put(base / "Rips/BIG_BUCK_BUNNY/B1_t00.mkv")
+os.truncate(base / "Rips/BIG_BUCK_BUNNY/B1_t00.mkv", 2_700_000_000)  # sparse
+put(base / "Rips/SINTEL/A1_t00.mkv")
+put(base / "Encoded/TEARS_OF_STEEL/C1_t00.mp4.part")
+put(state / "logs/20261229-190000-C1_t00.log", "Encoding: task 1 of 1, 41.20 % (92.1 fps, avg 90.0 fps, ETA 00h23m10s)\r")
+put(state / "held.json", json.dumps({"DVD_VIDEO": "the disc has no real name", "ELEPHANTS_DREAM": "name taken: Elephants Dream (2006).mp4"}))
+put(state / "failed.tsv", "%s\t1798572618\tHandBrakeCLI exit 3\n" % (base / "Rips/COSMOS_LAUNDROMAT/A1.mkv"))
+put(state / "published.tsv", "SPRING\tx\t%s\t1798000000\tkept\nCAMINANDES\tx\t%s\t%d\tkept\n" % (
+    base / "Library/Spring (2019).mp4", base / "Library/Caminandes & Co (2013).mp4", time.time()))
+
+os.environ.update(SNAP=str(snap), SNAP_REAL_HOME=str(home), SNAP_USER_COMMON=str(common), SNAP_USER_DATA=str(tmp / "data"),
+                  RIPELINE_COMMAND=str(tmp / "ripeline"), GTK_A11Y="none", PATH="%s:%s" % (snap / "bin", os.environ["PATH"]))
+os.environ.setdefault("GSK_RENDERER", "cairo")
+loader = importlib.machinery.SourceFileLoader("ripeline_gui", str(ROOT / "gui/ripeline-gui"))
+gui = importlib.util.module_from_spec(importlib.util.spec_from_loader("ripeline_gui", loader))
+loader.exec_module(gui)
+from gi.repository import GLib, Gtk
+
+result = 1
+app = gui.App()
+
+
+def picture(name):
+    w = app.window
+    if pictures:
+        pictures.mkdir(parents=True, exist_ok=True)
+        s = Gtk.Snapshot()
+        Gtk.WidgetPaintable.new(w).snapshot(s, w.get_width(), w.get_height())
+        w.get_renderer().render_texture(s.to_node(), None).save_to_png(str(pictures / (name + ".png")))
+
+
+def calls():
+    return (tmp / "calls").read_text().splitlines()
+
+
+def titles(section):
+    return [r.get_title() for r in section.rows]
+
+
+def dialog():
+    return app.window.get_visible_dialog()
+
+
+def story():
+    """Each yield waits that many milliseconds for the window."""
+    yield 3000
+    w = app.window
+    picture("now")
+    assert {(k[0], k[1]) for k in w.progress} == {("copy", "BIG_BUCK_BUNNY"), ("convert", "TEARS_OF_STEEL")}, w.progress
+    assert w.progress["convert", "TEARS_OF_STEEL"].detail.get_label() == "41%, about 23 min left"
+    assert titles(w.waiting) == ["Sintel"]
+    assert not w.watch.get_active() and w.setup.get_revealed()
+
+    w.stack.set_visible_child_name("needs")
+    yield 600
+    picture("needs-you")
+    assert w.needs.get_badge_number() == 3
+    assert titles(w.held) == ["DVD_VIDEO", "ELEPHANTS_DREAM"]
+
+    d = gui.NameDialog(w, "ELEPHANTS_DREAM", "Which film is it?")
+    d.present(w)
+    yield 800
+    picture("name")
+    assert d.get_height() > 300, "the dialog is squashed: %d" % d.get_height()
+    assert d.name.get_text() == "Elephants Dream" and not d.save.get_sensitive()
+    for bad in ("20", "abcd", "3006"):
+        d.year.set_text(bad)
+        assert not d.save.get_sensitive(), bad
+    d.year.set_text("2006")
+    assert d.save.get_sensitive()
+    d.apply()
+    yield 600
+    assert "file ELEPHANTS_DREAM movie Elephants Dream (2006)" in calls(), calls()
+
+    d = gui.NameDialog(w, "PLANET_S2", "")
+    d.present(w)
+    d.kind.set_selected(1)
+    d.name.set_text("Planet")
+    d.season.set_value(2)
+    d.first.set_value(5)
+    yield 600
+    d.apply()
+    yield 600
+    assert "file PLANET_S2 tv Planet 2 5" in calls(), calls()
+
+    w.stack.set_visible_child_name("finished")
+    yield 600
+    picture("finished")
+    assert titles(w.finished) == ["Caminandes &amp; Co (2013)", "Spring (2019)"], titles(w.finished)
+
+    app.setup()
+    yield 1500
+    picture("setup")
+    assert len(dialog().commands) >= 4 and dialog().copy_all.get_visible()
+    dialog().force_close()
+    yield 500
+
+    app.settings()
+    yield 1500
+    picture("settings")
+    dialog().quality.set_value(24)
+    yield 1200
+    assert "set quality 24" in calls(), calls()
+    dialog().force_close()
+    yield 500
+
+    w.watch.set_active(True)
+    yield 800
+    assert calls().index("start") < calls().index("resume")
+
+    for name in ("held.json", "failed.tsv", "published.tsv"):
+        (state / name).unlink()
+    shutil.rmtree(base / "Rips")
+    shutil.rmtree(base / "Encoded")
+    w.stack.set_visible_child_name("now")
+    yield 2800
+    picture("idle")
+    assert w.idle.get_visible() and not w.work.get_visible() and w.calm.get_visible() and w.empty.get_visible()
+
+    w.set_default_size(380, 640)
+    yield 600
+    picture("narrow")
+
+
+def step(it):
+    global result
+    try:
+        GLib.timeout_add(next(it), lambda: step(it) and False)
+        return
+    except StopIteration:
+        result = 0
+        print("GUI test passed")
+    except Exception:
+        traceback.print_exc()
+    app.quit()
+
+
+app.connect_after("activate", lambda _a: step(story()))
+app.run([])
+shutil.rmtree(tmp)
+sys.exit(result)

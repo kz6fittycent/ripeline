@@ -22,6 +22,21 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # Ubuntu 24.04 has the same GTK and libadwaita versions as the snap.
+  window:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y xvfb dbus python3-gi gir1.2-adw-1 adwaita-icon-theme
+      - run: timeout 120 xvfb-run -a dbus-run-session /usr/bin/python3 .github/tests/gui_test.py pictures
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: window-pictures
+          path: pictures
+          retention-days: 14
+
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 180
@@ -60,7 +75,7 @@ jobs:
           bash .github/tests/smoke-test.sh
 
   publish-edge:
-    needs: build
+    needs: [build, window]
     if: vars.RIPELINE_STORE_PUBLISH == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
