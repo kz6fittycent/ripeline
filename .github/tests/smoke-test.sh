@@ -20,6 +20,14 @@ for tool in "HandBrakeCLI --version" "ffprobe -version" "curl --version" "eject 
   if grep -qiE 'command not found|: not found|cannot open shared' <<< "$out"; then echo "$out"; fail "$tool does not start"; fi
 done
 
+# The window must stay open; 124 means it was still running when time was up.
+if command -v xvfb-run > /dev/null; then
+  code=0
+  out="$(timeout 20 xvfb-run -a ripeline.gui 2>&1)" || code=$?
+  [ "$code" = 124 ] || { echo "$out"; fail "the window closed by itself ($code)"; }
+  if grep -q Traceback <<< "$out"; then echo "$out"; fail "the window has an error"; fi
+fi
+
 ripeline set quality 22
 grep -qE 'quality +22' <<< "$(ripeline set)" || fail "settings are not saved"
 ripeline set quality 20

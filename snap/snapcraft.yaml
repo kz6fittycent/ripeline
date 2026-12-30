@@ -99,8 +99,10 @@ parts:
       cargo install cargo-c
 
   # HandBrakeCLI only, with Intel and NVIDIA encoding.
+  # The gnome extension's gpu-2404 part deletes libraries that the graphics snap also has,
+  # such as libva. Parts that come after it keep theirs; HandBrake and ripeline need them.
   handbrake:
-    after: [rust-toolchain]
+    after: [rust-toolchain, gpu-2404]
     plugin: nil
     source: https://github.com/HandBrake/HandBrake.git
     source-tag: "1.12.0"
@@ -178,6 +180,7 @@ parts:
 
   # The scripts read lengths, codecs and resolutions with ffprobe.
   ffprobe:
+    after: [gpu-2404]
     plugin: autotools
     source: https://github.com/FFmpeg/FFmpeg.git
     source-tag: n8.0
@@ -197,6 +200,7 @@ parts:
 
   # The same scripts the Ansible install uses, kept in one place.
   pipeline:
+    after: [gpu-2404]
     plugin: nil
     source: ansible/roles/rip_pipeline/files
     source-type: local

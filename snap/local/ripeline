@@ -230,6 +230,9 @@ def checks():
     line(library.is_dir() and os.access(library, os.W_OK), "Library: %s" % library,
          "RipeLine can't write there. A folder under /media or /mnt needs this:",
          "sudo snap connect ripeline:removable-media")
+    if not usable_encoders():
+        line(False, "Converting", "HandBrake doesn't start. Please report this: https://github.com/kz6fittycent/ripeline/issues")
+        return out
     slow = " (on the processor, so it is slow)" if encoder.startswith("x26") else ""
     line(True, "Converting with %s%s" % (encoder, slow))
     return out
