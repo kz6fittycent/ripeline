@@ -1,53 +1,63 @@
 <p align="center"><img src="store/banner.png" alt="RipeLine: Put in a disc. Watch the movie."></p>
 
-[![License: GPL v3](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
-[![Ko-fi](https://img.shields.io/badge/Ko--fi-support-ff5e5b?logo=ko-fi&logoColor=white)](https://ko-fi.com/kz6fittycent)
-[![Patreon](https://img.shields.io/badge/Patreon-support-f96854?logo=patreon&logoColor=white)](https://www.patreon.com/kz6fittycent)
+RipeLine turns your DVDs and Blu-rays into video files you can watch on any screen in the house. Put in a disc and walk
+away. RipeLine finds the movie or the episodes, copies them, converts them, names them and ejects the disc.
 
-RipeLine turns your shelf of DVDs and Blu-rays into a library you can watch on any screen in the house. Put a disc in
-the drive and walk away: it finds the movie, copies it, converts it, names it, adds it to Plex and ejects the disc.
+<p align="center"><img src="docs/screenshots/now.png" width="640" alt="RipeLine copying one disc and converting another"></p>
 
-> **Status: early.** The pipeline works today on Linux, set up with Ansible. The app with windows and buttons, and the
-> snap, are being built. See the [roadmap](ROADMAP.md).
+> **Not in the Snap Store yet.** RipeLine is being tested, and is waiting for a
+> [change to the MakeMKV snap](https://github.com/diddlesnaps/makemkv/pull/44) and for the store's approval. The install
+> steps below will work once both are done.
 
-## What works today
+## What you need
 
-- **Finds the right title.** Picks the main film, or every episode on a TV disc, and skips decoy playlists.
-- **Converts it.** H.265 with the original surround track plus stereo, using Intel QuickSync when there is one.
-- **Names and files it** the way Plex expects, and replaces an older copy only with a better one. The old copy is kept
-  for 14 days.
-- **Asks when it isn't sure.** A disc with a meaningless name waits for you instead of being filed wrongly.
-- **Keeps going.** Put in the next disc while the last one converts. A power cut doesn't leave half a movie behind.
-- **Tells you.** Optional Telegram messages, with commands to check on it or name a disc from your phone.
-
-## What's coming
-
-- **An app** with a setup wizard and a disc editor. No terminal, no config files.
-- **A snap**, so installing it takes one click.
-- **A shared disc database**: an odd disc sorted out once is sorted out for everyone.
-- **Two-disc films** joined into one movie.
-- **Optional AI help** through MCP, for people who already use an assistant. RipeLine never needs it.
+- A Linux computer that can run [snaps](https://snapcraft.io/docs/installing-snapd), with a 64-bit Intel or AMD processor
+- A DVD or Blu-ray drive
+- Free disk space while it works: about 10 GB for a DVD, or 60 GB for a Blu-ray (more for 4K discs)
+- Nice to have: Intel graphics or an NVIDIA card, which make converting much faster
 
 ## Install
 
-**Today:** on Debian 13, follow [`ansible/README.md`](ansible/README.md).
+1. Install RipeLine and MakeMKV, the app it uses to read discs:
 
-**Soon:** `sudo snap install ripeline`. The first snap is being tested. It has a simple window and a terminal command, and needs
-[a small change to the MakeMKV snap](https://github.com/diddlesnaps/makemkv/pull/44) before it can work for everyone.
+   ```
+   sudo snap install ripeline makemkv
+   ```
 
-RipeLine uses [MakeMKV](https://www.makemkv.com/) to read discs. It isn't part of RipeLine and has its own license:
-Blu-rays need a key after the trial, DVDs don't.
+2. Let RipeLine use MakeMKV and your disc drive:
 
-## Screenshots
+   ```
+   sudo snap connect ripeline:makemkv-cli makemkv:makemkv-cli
+   sudo snap connect ripeline:optical-drive
+   sudo snap connect ripeline:optical-write
+   sudo snap connect ripeline:hardware-observe
+   ```
 
-These will come with the app.
+3. Open **RipeLine** from your apps, and turn on **Copy discs automatically**.
 
-## Help and contributing
+If something is missing, RipeLine shows a **Set up** button with the commands to fix it.
 
-- **Guide:** the [wiki](https://github.com/kz6fittycent/ripeline/wiki)
-- **A disc it got wrong:** [report the disc](https://github.com/kz6fittycent/ripeline/issues/new?template=disc.yml).
-  Those reports are the most useful thing you can send.
-- **Code:** [CONTRIBUTING.md](CONTRIBUTING.md)
+## Use it
+
+1. **Put in a disc.** RipeLine ejects it when it's copied. You can put in the next one right away.
+2. **Check "Needs you".** If a disc has a meaningless name, RipeLine asks what it is instead of guessing.
+3. **Watch it.** Films are in `Videos/RipeLine/Library`, in the `Movies` and `TV Shows` folders. Add those to Plex or
+   Jellyfin, or just open the files.
+
+| It asks when it isn't sure | You say what it is |
+|---|---|
+| ![Two discs waiting for a name](docs/screenshots/needs-you.png) | ![Giving a disc its title and year](docs/screenshots/name.png) |
+
+**If RipeLine asks for a MakeMKV key:** MakeMKV has a free trial and then needs a key, for DVDs too. See
+[MakeMKV key](https://github.com/kz6fittycent/ripeline/wiki/MakeMKV-Key).
+
+## Help
+
+- **[The guide](https://github.com/kz6fittycent/ripeline/wiki)** covers setup, settings and problem discs.
+- **Did it get a disc wrong?** [Report the disc](https://github.com/kz6fittycent/ripeline/issues/new?template=disc.yml).
+  It's the most useful thing you can send.
+- **Want to help build it?** See [CONTRIBUTING.md](CONTRIBUTING.md) and the [roadmap](ROADMAP.md).
+- **Running a server without a screen?** There is also an [Ansible setup for Debian](ansible/README.md).
 
 ## Support RipeLine
 
@@ -56,9 +66,9 @@ RipeLine is free: no price, no ads, no account. If it saved you some time, you c
 
 ## Copying discs and the law
 
-RipeLine is for discs you own, for your own use. The rules on copying discs differ between countries, and some don't
-allow it even then. Check yours. RipeLine contains no decryption code or keys.
+RipeLine is for discs you own, for your own use. Some countries don't allow copying even then, so check your local rules.
+RipeLine contains no decryption code or keys.
 
 ## License
 
-[GPL-3.0-or-later](LICENSE). RipeLine is not affiliated with MakeMKV, HandBrake or Plex.
+[GPL-3.0-or-later](LICENSE). RipeLine is not affiliated with MakeMKV, HandBrake, Plex or Jellyfin.

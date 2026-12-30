@@ -19,5 +19,5 @@ body:
     id: scan
     attributes:
       label: Scan
-      description: With the disc in the drive, run `rip-auto plan` and paste what it prints.
+      description: With the disc in the drive, run `ripeline plan` and paste what it prints.
       render: text

@@ -3,6 +3,7 @@ which commands it runs, and saves a picture of each one.
 
   xvfb-run dbus-run-session python3 .github/tests/gui_test.py [PICTURES_FOLDER]
 """
+import fcntl
 import importlib.machinery
 import importlib.util
 import json
@@ -51,6 +52,7 @@ put(state / "published.tsv", "SPRING\tx\t%s\t1798000000\tkept\nCAMINANDES\tx\t%s
 os.environ.update(SNAP=str(snap), SNAP_REAL_HOME=str(home), SNAP_USER_COMMON=str(common), SNAP_USER_DATA=str(tmp / "data"),
                   RIPELINE_COMMAND=str(tmp / "ripeline"), GTK_A11Y="none", PATH="%s:%s" % (snap / "bin", os.environ["PATH"]))
 os.environ.setdefault("GSK_RENDERER", "cairo")
+os.environ["GDK_BACKEND"] = "x11"  # Xvfb's screen, never the desktop of whoever runs this
 loader = importlib.machinery.SourceFileLoader("ripeline_gui", str(ROOT / "gui/ripeline-gui"))
 gui = importlib.util.module_from_spec(importlib.util.spec_from_loader("ripeline_gui", loader))
 loader.exec_module(gui)
@@ -61,12 +63,14 @@ app = gui.App()
 
 
 def picture(name):
+    """Save what the window last drew. One lasting paintable: a new one is empty until the next frame."""
+    if not pictures:
+        return
     w = app.window
-    if pictures:
-        pictures.mkdir(parents=True, exist_ok=True)
-        s = Gtk.Snapshot()
-        Gtk.WidgetPaintable.new(w).snapshot(s, w.get_width(), w.get_height())
-        w.get_renderer().render_texture(s.to_node(), None).save_to_png(str(pictures / (name + ".png")))
+    pictures.mkdir(parents=True, exist_ok=True)
+    s = Gtk.Snapshot()
+    app.paintable.snapshot(s, w.get_width(), w.get_height())
+    w.get_renderer().render_texture(s.to_node(), None).save_to_png(str(pictures / (name + ".png")))
 
 
 def calls():
@@ -83,6 +87,7 @@ def dialog():
 
 def story():
     """Yield a number to wait that many milliseconds, or a check to wait until it is true."""
+    app.paintable = Gtk.WidgetPaintable.new(app.window)
     yield lambda: app.window.progress and app.window.setup.get_revealed()
     yield 600  # animations
     w = app.window
@@ -91,6 +96,17 @@ def story():
     assert w.progress["convert", "TEARS_OF_STEEL"].detail.get_label() == "41%, about 23 min left"
     assert titles(w.waiting) == ["Sintel"]
     assert not w.watch.get_active() and w.setup.get_revealed()
+
+    # The same screen when everything is set up and the watcher runs: the picture for the README
+    with open(state / "ripeline.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        lock.write(str(os.getpid()))
+        lock.flush()
+        yield lambda: w.watch.get_active()
+        w.set_missing([])
+        yield 600
+        picture("now-ready")
+    yield lambda: not w.watch.get_active()
 
     w.stack.set_visible_child_name("needs")
     yield 600

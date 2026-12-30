@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.kz6fittycent.ripeline</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>RipeLine</name>
+  <summary>Put in a disc, watch the movie</summary>
+  <developer id="io.github.kz6fittycent"><name>kz6fittycent</name></developer>
+  <description>
+    <p>RipeLine turns your DVDs and Blu-rays into video files you can watch on any screen in the house. Put in a disc and walk away: it finds the movie or the episodes, copies them, converts them, names them and ejects the disc.</p>
+    <p>When it isn't sure what a disc is, it asks instead of guessing.</p>
+  </description>
+  <launchable type="desktop-id">ripeline_ripeline.desktop</launchable>
+  <url type="homepage">https://github.com/kz6fittycent/ripeline</url>
+  <url type="bugtracker">https://github.com/kz6fittycent/ripeline/issues</url>
+  <url type="help">https://github.com/kz6fittycent/ripeline/wiki</url>
+  <url type="donation">https://ko-fi.com/kz6fittycent</url>
+  <screenshots>
+    <screenshot type="default"><caption>What it is copying and converting</caption><image>https://raw.githubusercontent.com/kz6fittycent/ripeline/main/docs/screenshots/now.png</image></screenshot>
+    <screenshot><caption>Discs it wants to ask you about</caption><image>https://raw.githubusercontent.com/kz6fittycent/ripeline/main/docs/screenshots/needs-you.png</image></screenshot>
+    <screenshot><caption>Naming a disc</caption><image>https://raw.githubusercontent.com/kz6fittycent/ripeline/main/docs/screenshots/name.png</image></screenshot>
+  </screenshots>
+  <content_rating type="oars-1.1"/>
+</component>

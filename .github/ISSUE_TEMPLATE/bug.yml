@@ -18,5 +18,5 @@ body:
     id: log
     attributes:
       label: Log
-      description: "The end of `journalctl --user -u rip-auto -u rip-encode`. It can contain file names and server addresses, so check it first."
+      description: "In the Terminal app, run `tail -50 ~/snap/ripeline/common/.local/state/rip-encode/ripeline.log` and paste what it prints. It can contain file names and server addresses, so check it first."
       render: text

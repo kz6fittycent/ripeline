@@ -4,25 +4,25 @@ version: "0.1.0"
 title: RipeLine
 summary: Put in a disc. Watch the movie.
 description: |
-  RipeLine turns your DVDs and Blu-rays into a library you can watch on any
+  RipeLine turns your DVDs and Blu-rays into video files you can watch on any
   screen in the house. Put in a disc and walk away: it finds the movie or the
   episodes, copies them, converts them, names them and ejects the disc.
-
-  This is an early version. The window shows progress, asks about discs it isn't
-  sure of and has the settings. A disc editor comes later.
 
   - Picks the main film, or every episode on a TV disc.
   - Converts to H.265 on an Intel or NVIDIA graphics card, or on the processor.
   - Names files the way Plex and Jellyfin expect.
   - Asks when it isn't sure, instead of filing a disc wrongly.
 
-  RipeLine uses MakeMKV, which is a separate snap with its own license.
-  Blu-rays need a MakeMKV key after the trial.
+  Before the first disc
 
-  To begin:
-    ripeline doctor     check the setup, and what to do about it
-    ripeline start      watch the drive, now and every time you log in
-    ripeline            see what it is doing
+  RipeLine reads discs with MakeMKV, a separate app with its own license. It
+  asks for a MakeMKV key when MakeMKV needs one. RipeLine also needs your
+  permission to use the disc drive. Open RipeLine and choose Set up: it shows
+  what is missing and the commands to copy.
+
+  Your films go to Videos/RipeLine/Library. You can change that in Settings.
+
+  This is an early version. Please report discs it gets wrong.
 
   Copy only discs you own, and check the law where you live.
 license: GPL-3.0-or-later AND GPL-2.0-only
@@ -75,6 +75,7 @@ apps:
       - removable-media
   gui:
     command: bin/ripeline-gui
+    common-id: io.github.kz6fittycent.ripeline
     extensions: [gnome]
     # Only GNOME's libraries here: HandBrake's older ones would be found first and break GTK.
     environment:
@@ -235,6 +236,7 @@ parts:
     source-type: local
     override-build: |
       install -Dm755 -t "$CRAFT_PART_INSTALL/bin" ripeline-gui
+      install -Dm644 -t "$CRAFT_PART_INSTALL/usr/share/metainfo" io.github.kz6fittycent.ripeline.metainfo.xml
       for size in 48 64 128 256 512; do
         install -Dm644 "$CRAFT_PROJECT_DIR/assets/icon/ripeline-$size.png" \
           "$CRAFT_PART_INSTALL/share/icons/hicolor/${size}x$size/apps/io.github.kz6fittycent.ripeline.png"

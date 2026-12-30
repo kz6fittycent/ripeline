@@ -1,2 +1,7 @@
-Screenshots of the real app go here once there is one: `now.png`, `needs-you.png`, `disc-editor.png`, `library.png` and
-`setup.png`. No mockups, so nobody mistakes a plan for a feature.
+Pictures of the real window with sample discs, made by the window test. To make them again:
+
+```
+xvfb-run -a dbus-run-session python3 .github/tests/gui_test.py pictures
+```
+
+`now.png` is the test's `now-ready.png`.
