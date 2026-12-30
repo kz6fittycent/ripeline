@@ -15,4 +15,12 @@ D=$HOME/.MakeMKV
 if [ -f "$D/_private_data.tar" ] && [ "$(stat -c %s "$D/_private_data.tar")" -lt 100000 ]; then
   rm -f "$D/update.conf"
 fi
+# MakeMKV looks for its rules for choosing tracks next to its own program, where the shared files
+# don't have them. It also looks here.
+mkdir -p "$D"
+if tar xOf "$M/usr/share/MakeMKV.dist/appdata.tar" default.mmcp.xml > "$D/profile.$$" 2>/dev/null; then
+  mv "$D/profile.$$" "$D/default.mmcp.xml"
+else
+  rm -f "$D/profile.$$"
+fi
 exec "$M/usr/bin/makemkvcon" "$@"

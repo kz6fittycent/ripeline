@@ -26,6 +26,7 @@ Settings
   ripeline set quality 20          lower is better and bigger
   ripeline set upscale on|off      enlarge everything to 4K
   ripeline set encoder auto|NAME
+  ripeline set language auto|NAME  the sound to keep, like french
   ripeline set lookup on|off       look up names online (TheDiscDb, Wikidata)
 
 AI assistants
@@ -54,8 +55,19 @@ LOCK = STATE / "ripeline.lock"
 LOG = STATE / "ripeline.log"
 BIN = SNAP / "bin"
 BASE = REAL_HOME / "Videos/RipeLine"
-DEFAULTS = {"library": str(BASE / "Library"), "quality": 20, "upscale": False, "encoder": "auto", "lookup": True}
+DEFAULTS = {"library": str(BASE / "Library"), "quality": 20, "upscale": False, "encoder": "auto", "lookup": True,
+            "language": "auto"}
 ENCODERS = ("qsv_h265_10bit", "qsv_h265", "nvenc_h265_10bit", "nvenc_h265", "x265_10bit")
+# The computer's code, the one HandBrake and MakeMKV both know (not "fre" or "ger"), and the name.
+LANGUAGES = {code: (short, name) for short, code, name in (
+    ("en", "eng", "English"), ("zh", "zho", "Chinese"), ("cs", "ces", "Czech"), ("da", "dan", "Danish"),
+    ("nl", "nld", "Dutch"), ("fi", "fin", "Finnish"), ("fr", "fra", "French"), ("de", "deu", "German"),
+    ("el", "ell", "Greek"), ("hi", "hin", "Hindi"), ("hu", "hun", "Hungarian"), ("it", "ita", "Italian"),
+    ("ja", "jpn", "Japanese"), ("ko", "kor", "Korean"), ("nb", "nor", "Norwegian"), ("pl", "pol", "Polish"),
+    ("pt", "por", "Portuguese"), ("ru", "rus", "Russian"), ("es", "spa", "Spanish"), ("sv", "swe", "Swedish"),
+    ("tr", "tur", "Turkish"), ("uk", "ukr", "Ukrainian"))}
+# MakeMKV's own rule, plus "audio". Without that, a disc that lacks the language is copied without any sound.
+TRACKS = "-sel:all,+sel:(favlang|nolang|single|audio),-sel:(havemulti|havecore),-sel:mvcvideo,=100:all,-10:favlang"
 
 
 def settings():
@@ -95,6 +107,32 @@ def pick_encoder(wanted):
     return next((e for e in ENCODERS if e in have), "x265_10bit")
 
 
+def computer_language():
+    for name in ("LC_ALL", "LC_MESSAGES", "LANG"):
+        if os.environ.get(name):
+            short = {"nn": "nb", "no": "nb"}.get(os.environ[name][:2], os.environ[name][:2])
+            return next((code for code, (s, _) in LANGUAGES.items() if s == short), "eng")
+    return "eng"
+
+
+def tell_makemkv(language):
+    """Put the language into MakeMKV's settings, next to the key and whatever else it keeps there."""
+    conf = HOME / ".MakeMKV/settings.conf"
+    try:
+        old = conf.read_text()
+    except OSError:
+        old = ""
+    ours = {"app_PreferredLanguage": language, "app_DefaultSelectionString": TRACKS}
+    kept = [l for l in old.splitlines() if l.split("=")[0].strip() not in ours]
+    new = "\n".join(kept + ['%s = "%s"' % o for o in ours.items()]) + "\n"
+    if new != old:
+        conf.parent.mkdir(parents=True, exist_ok=True)
+        part = conf.with_name("settings.conf.%d" % os.getpid())
+        part.touch(0o600)
+        part.write_text(new)
+        part.replace(conf)
+
+
 def prepare():
     """Write the pipeline's config and HandBrake preset from the settings."""
     s = settings()
@@ -106,12 +144,14 @@ def prepare():
     CONFIG.write_text("# Written by RipeLine. Change it with: ripeline set\n"
                       "RIPS=%s\nOUT=%s\nSHARE=%s\nFILM_NAMES=%s\n"
                       % (BASE / "Rips", BASE / "Encoded", library, "lookup" if s["lookup"] else "ask"))
+    language = computer_language() if s["language"] == "auto" else s["language"]
+    tell_makemkv(language)
     encoder = pick_encoder(s["encoder"])
     preset = json.loads((SNAP / "share/preset.json").read_text())
     p = preset["PresetList"][0]
     p.update(VideoEncoder=encoder, VideoQualitySlider=float(s["quality"]), VideoOptionExtra="",
              VideoPreset="quality" if encoder.startswith("qsv") else "slow" if encoder.startswith("nvenc") else "medium",
-             PictureAllowUpscaling=bool(s["upscale"]))
+             PictureAllowUpscaling=bool(s["upscale"]), AudioLanguageList=[language])
     if not s["upscale"]:
         p["PicturePAR"] = "auto"  # keep a DVD's 480 lines; the player stretches them to widescreen
     PRESET.write_text(json.dumps(preset, indent=2))
@@ -362,7 +402,8 @@ def change(args):
     s = settings()
     if args == ["--json"]:
         have = usable_encoders()
-        print(json.dumps({**s, "encoders": [e for e in ENCODERS if e in have]}))
+        print(json.dumps({**s, "encoders": [e for e in ENCODERS if e in have],
+                          "languages": {c: n for c, (_, n) in LANGUAGES.items()}, "computer_language": computer_language()}))
         return 0
     if not args:
         for k, v in s.items():
@@ -384,6 +425,11 @@ def change(args):
         if value not in ("on", "off"):
             sys.exit("Say on or off.")
         value = value == "on"
+    elif key == "language":
+        found = [c for c, names in LANGUAGES.items() if value.lower() in (c, names[0], names[1].lower())]
+        if value != "auto" and not found:
+            sys.exit("RipeLine doesn't know that language. It knows: " + ", ".join(n for _, n in LANGUAGES.values()))
+        value = "auto" if value == "auto" else found[0]
     elif value != "auto" and value not in usable_encoders():
         sys.exit("This computer can't use %s. It can use: %s" % (value, ", ".join(e for e in ENCODERS if e in usable_encoders())))
     s[key] = value

@@ -43,7 +43,7 @@ Done first because the snap design depends on it. See [Snap](#snap).
 - [x] Copy of the MakeMKV snap (1.18.3) with a content slot
 - [x] Tiny strict test snap that rips a DVD title through that slot
 - [x] Same test with MakeMKV 2.1.0
-- [ ] Same test with a Blu-ray
+- [x] Same test with a Blu-ray (2026-12-30: same title, size and length as a normal rip)
 
 **Done when** a strictly confined snap rips a disc using MakeMKV from the other snap.
 

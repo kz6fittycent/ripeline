@@ -381,6 +381,18 @@ class SettingsDialog(Adw.Dialog):
         video.add(encoder)
         self.encoder = encoder
 
+        sound = Adw.PreferencesGroup(title="Sound", description="If a disc doesn't have this language, RipeLine keeps the first one it has.")
+        codes = ["auto", *values["languages"]]
+        own = values["languages"][values["computer_language"]]
+        language = Adw.ComboRow(title="Language", model=Gtk.StringList.new(["Automatic: " + own, *values["languages"].values()]))
+        language.set_use_subtitle(True)
+        language.set_selected(codes.index(values["language"]) if values["language"] in codes else 0)
+        language.set_subtitle(language.get_selected_item().get_string())
+        language.connect("notify::selected", lambda r, _p: self.save("language", codes[r.get_selected()]))
+        whole_names(language)
+        sound.add(language)
+        self.language = language
+
         mkv = Adw.PreferencesGroup(title="MakeMKV", description="MakeMKV stops reading discs when its trial or its version runs out. "
                                                                 "A key gets it going again: buy one, or use the free one from its forum.")
         mkv.set_header_suffix(button("Get a key", lambda: Gtk.UriLauncher.new(KEY_SITE).launch(window, None, None)))
@@ -388,7 +400,7 @@ class SettingsDialog(Adw.Dialog):
         self.key.connect("apply", self.save_key)
         mkv.add(self.key)
 
-        view = Adw.ToolbarView(content=page(files, video, mkv))
+        view = Adw.ToolbarView(content=page(files, video, sound, mkv))
         view.add_top_bar(Adw.HeaderBar())
         self.toasts = Adw.ToastOverlay(child=view)
         self.set_child(self.toasts)

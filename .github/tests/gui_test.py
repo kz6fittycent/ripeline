@@ -52,6 +52,7 @@ put(state / "published.tsv", "SPRING\tx\t%s\t1798000000\tkept\nCAMINANDES\tx\t%s
 
 os.environ.update(SNAP=str(snap), SNAP_REAL_HOME=str(home), SNAP_USER_COMMON=str(common), SNAP_USER_DATA=str(tmp / "data"),
                   RIPELINE_COMMAND=str(tmp / "ripeline"), GTK_A11Y="none", PATH="%s:%s" % (snap / "bin", os.environ["PATH"]))
+os.environ["LC_ALL"] = "C.UTF-8"  # not the language of whoever runs this
 os.environ.setdefault("GSK_RENDERER", "cairo")
 os.environ["GDK_BACKEND"] = "x11"  # Xvfb's screen, never the desktop of whoever runs this
 loader = importlib.machinery.SourceFileLoader("ripeline_gui", str(ROOT / "gui/ripeline-gui"))
@@ -189,6 +190,10 @@ def story():
     assert not any(cut for _, cut in shown), shown
     row.activate()
     yield 400
+    assert dialog().language.get_subtitle() == "Automatic: English", dialog().language.get_subtitle()
+    dialog().language.set_selected(list(dialog().values["languages"]).index("fra") + 1)
+    yield lambda: "set language fra" in calls()
+    assert dialog().language.get_subtitle() == "French"
     small = dialog().get_content_width()
     w.set_default_size(1240, 960)
     yield lambda: dialog().get_content_width() > small
