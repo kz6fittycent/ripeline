@@ -1,8 +1,12 @@
 """Does rip-name pick the right film, and ask when it can't know? Works offline, with data copied from Wikidata (CC0)."""
 import importlib.machinery
 import importlib.util
+import os
+import sys
+import tempfile
 from pathlib import Path
 
+sys.dont_write_bytecode = True
 BIN = Path(__file__).resolve().parents[2] / "ansible/roles/rip_pipeline/files/bin/rip-name"
 loader = importlib.machinery.SourceFileLoader("rip_name", str(BIN))
 rip_name = importlib.util.module_from_spec(importlib.util.spec_from_loader("rip_name", loader))
@@ -29,6 +33,14 @@ for label, minutes, films, sure in (
     assert got["sure"] == sure, (label, minutes, got)
 assert rip_name.pick(["parody"], 90, [film("Parody XXX", 2010, 90)])["guesses"] == []
 assert rip_name.words("WALK_THE_LINE_16X9_WS") == ["walk", "the", "line"]
+
+
+# A studio's code at the end may go. A number may not: the sequel is another film.
+real_search, rip_name.search = rip_name.search, lambda wanted: [film("Peter Pan", 1953, 76, 90)]
+assert rip_name.by_name("PETER_PAN_FD", 72.3)["sure"] == "Peter Pan (1953)"
+for sequel in ("Peter_Pan_2", "PETER_PAN_II"):
+    assert rip_name.by_name(sequel, 72.3) == {"sure": "", "guesses": []}, sequel
+rip_name.search = real_search
 
 
 def disc(title, year, size, length, kind="Movie"):
@@ -95,5 +107,21 @@ assert rip_name.episodes(ripped(21, 22), two)["episodes"] == {"0": [1, 1, 1]}   
 for season, episode, answer in (("Season 2", "7", [2, 7, 7]), ("1", "3 & 4", [1, 3, 4]), ("1", "1-E2", [1, 1, 2]),
                                 ("1", "4.5", None), ("", "4", None), ("1", "", None), ("1", "5-2", None)):
     assert rip_name.episode_of(row(20, season, episode)) == answer, (season, episode)
+
+# `ripeline replace` keeps the episode numbers of a disc that TheDiscDb knows. A person's own answer beats them.
+with tempfile.TemporaryDirectory() as home:
+    os.environ.update(HOME=home, FILM_NAMES="lookup", SHARE=home + "/Library")
+    loader = importlib.machinery.SourceFileLoader("rip_publish", str(BIN.with_name("rip-publish")))
+    rip_publish = importlib.util.module_from_spec(importlib.util.spec_from_loader("rip_publish", loader))
+    loader.exec_module(rip_publish)
+    rip_publish.STATE.mkdir(parents=True)
+    rip_publish.duration = lambda f: 1500
+    rip_publish.jsave(rip_publish.DISCS, {"BOX": {"T1": [1, 1500]}})
+    rip_publish.jsave(rip_publish.SHOWS, {"BOX": {"show": "Lost (2004)", "episodes": {"T1": [2, 5, 5]}}})
+    for said, name in ((None, "Lost (2004) - S02E05.mp4"), ({"kind": None, "replace": True}, "Lost (2004) - S02E05.mp4"),
+                       ({"kind": "tv", "show": "Mine", "season": 1, "first": 3}, "Mine - S01E03.mp4")):
+        rip_publish.jsave(rip_publish.OVERRIDES, {"BOX": said} if said else {})
+        plan, why = rip_publish.classify("BOX", [Path("/x/BOX/T1.mp4")])
+        assert plan and plan[0][1].name == name, (said, plan, why)
 
 print("Name test passed")

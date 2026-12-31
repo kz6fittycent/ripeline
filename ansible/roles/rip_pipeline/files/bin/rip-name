@@ -253,8 +253,10 @@ def lookup(name, minutes, size=0, seconds=0):
 def by_name(name, minutes):
     wanted = words(name)
     answer = {"sure": "", "guesses": []}
-    # A_TEAM_FD: when nothing has that name, the last bit may be a studio's code.
-    for attempt in (wanted, wanted[:-1] if len(wanted) > 1 and len(wanted[-1]) <= 3 else []):
+    # A_TEAM_FD: when nothing has that name, the last bit may be a studio's code. A number is not:
+    # PETER_PAN_2 is another film than Peter Pan, and nearly as long.
+    code = len(wanted) > 1 and len(wanted[-1]) <= 3 and not re.fullmatch(r"\d+|[ivx]+", wanted[-1])
+    for attempt in (wanted, wanted[:-1] if code else []):
         if attempt and not answer["guesses"]:
             answer = pick(attempt, minutes, search(attempt))
     return answer
